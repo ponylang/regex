@@ -1,5 +1,6 @@
 use @pcre2_get_ovector_count_8[U32](match_data: Pointer[_Match] tag)
-use @pcre2_get_startchar_8[USize](match_data: Pointer[_Match] tag)
+use @pcre2_get_ovector_pointer_8[Pointer[USize]](
+  match_data: Pointer[_Match] tag)
 use @pcre2_substring_length_bynumber_8[I32](match_data: Pointer[_Match] tag,
   number: U32, length: Pointer[USize])
 use @pcre2_substring_copy_bynumber_8[I32](match_data: Pointer[_Match] tag,
@@ -35,17 +36,32 @@ class Match
 
   fun start_pos(): USize =>
     """
-    Returns the character position of the first character in the match.
+    Returns the byte offset in the subject of the first byte of the match, the
+    text that `apply(0)` returns.
     """
-    @pcre2_get_startchar_8(_match)
+    _ovector(0)
 
   fun end_pos(): USize =>
     """
-    Returns the character position of the last character in the match.
+    Returns the byte offset in the subject of the last byte of the match.
+    For an empty match, the result is `start_pos() - 1`, which wraps to
+    `USize.max_value()` when the match is at offset 0.
     """
     var len = USize(0)
     @pcre2_substring_length_bynumber_8(_match, U32(0), addressof len)
     start_pos() + (len - 1)
+
+  fun _ovector(i: USize): USize =>
+    """
+    Returns entry `i` of the match's offset vector. Entry 0 is the start of
+    the match and entry 1 is the byte after its end.
+    """
+    try
+      Array[USize].from_cpointer(@pcre2_get_ovector_pointer_8(_match), 2)(i)?
+    else
+      _Unreachable()
+      0
+    end
 
   fun apply[A: (ByteSeq iso & ResizableSeq[U8] iso) = String iso](
     i: U32): A^ ?
