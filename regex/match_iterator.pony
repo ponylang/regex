@@ -12,7 +12,8 @@ class MatchIterator is Iterator[Match]
   new create(regex': Regex box, subject': String, offset': USize = 0) =>
     """
     Creates a new Match Iterator from a regular expression and a subject
-    string.
+    string. The first search starts at `offset'`. See `Regex.matches` for the
+    later searches.
     """
     _regex = regex'
     _subject = consume subject'

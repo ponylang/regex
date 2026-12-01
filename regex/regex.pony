@@ -36,6 +36,51 @@ actor Main
     end
 ```
 
+## Pattern options
+
+PCRE2 reads inline settings inside a pattern: `(?i)` for caseless matching,
+`(?m)` for multiline `^` and `$`, and `(?s)` for a `.` that matches a newline.
+A setting applies from where it appears to the end of its group, so put
+settings at the start of the pattern. A setting at the end of a pattern has
+no effect.
+
+To set a mode from outside the pattern, for example from a command-line flag,
+pass options to `Regex.create`:
+
+```pony
+let r = Regex(pattern where options = [RegexCaseless; RegexMultiline])?
+```
+
+`Regex.create` takes the options as `val`. To build them from several flags,
+create the array inside `recover val`:
+
+```pony
+let options: Array[RegexCompileOption] val =
+  recover val
+    let o = Array[RegexCompileOption]
+    if ignore_case then o.push(RegexCaseless) end
+    if multiline then o.push(RegexMultiline) end
+    o
+  end
+let r = Regex(pattern where options = options)?
+```
+
+Options also work for a pattern that starts with a setting such as `(*UCP)` or
+`(*CRLF)`. For example, a program can add `(*UCP)` in front of any pattern, to
+make `\w`, `\d` and similar classes match by Unicode properties, and then pass
+`RegexCaseless`. Adding `(?i)` in front of a pattern that starts with such a
+setting does not work: the pattern then fails to compile, because those
+settings must come at the very start of the pattern.
+
+There is no option for `(?x)` or `(?U)`. `(?x)` changes what white space and
+`#` mean, and `(?U)` swaps greedy and lazy repeats, so do not add them to a
+pattern you did not write.
+
+To require that a whole subject matches, use both `RegexAnchored` and
+`RegexEndAnchored`. `^...$` is not enough: it also accepts a subject with a
+newline at the end, and so does `\A...\Z`. In a pattern, `\z` matches only
+at the very end of the subject.
+
 """
 
 use "lib:pcre2-8"
@@ -44,6 +89,9 @@ use @pcre2_compile_8[Pointer[_Pattern]](
   pattern: Pointer[U8] tag, size: USize, options: U32,
   errcode: Pointer[I32] tag, offset: Pointer[USize],
   ccontext: Pointer[_CompileContext] tag)
+// Only for queries that write a 32-bit value.
+use @pcre2_pattern_info_8[I32](
+  code: Pointer[_Pattern] tag, what: U32, where_to: Pointer[U32])
 use @pcre2_compile_context_create_8[Pointer[_CompileContext]](
   gcontext: Pointer[U8])
 use @pcre2_set_compile_extra_options_8[I32](
@@ -85,6 +133,7 @@ primitive _PCRE2
   fun not_empty(): U32 => 0x00000004          // PCRE2_NOTEMPTY
   fun not_empty_atstart(): U32 => 0x00000008  // PCRE2_NOTEMPTY_ATSTART
   fun err_no_memory(): I32 => -48             // PCRE2_ERROR_NOMEMORY
+  fun info_argoptions(): U32 => 1             // PCRE2_INFO_ARGOPTIONS
 
   fun extra_allow_lookaround_bsk(): U32 =>
     0x00000040 // PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK
@@ -92,18 +141,20 @@ primitive _PCRE2
 primitive _Compile
   fun apply(
     from: ByteSeq box,
+    compile_options: U32,
     ccontext: Pointer[_CompileContext] tag = Pointer[_CompileContext])
     : Pointer[_Pattern]
   =>
     """
-    Compile `from` in UTF mode. Returns a null pointer for an invalid pattern.
+    Compile `from` in UTF mode, with the `compile_options` bits set as well.
+    Returns a null pointer for an invalid pattern.
     """
     var err: I32 = 0
     var erroffset: USize = 0
     @pcre2_compile_8(
       from.cpointer(),
       from.size(),
-      _PCRE2.utf(),
+      _PCRE2.utf() or compile_options,
       addressof err,
       addressof erroffset,
       ccontext)
@@ -131,11 +182,24 @@ class Regex
   var _pattern: Pointer[_Pattern]
   let _jit: Bool
 
-  new create(from: ByteSeq box, jit: Bool = true) ? =>
+  new create(
+    from: ByteSeq box,
+    jit: Bool = true,
+    options: ReadSeq[RegexCompileOption] val = [])
+    ?
+  =>
     """
     Compile a regular expression. Raises an error for an invalid expression.
+
+    The pattern is always compiled in UTF mode. A pattern that is not valid
+    UTF-8 raises an error, whatever the options.
+
+    `options` changes how the pattern is compiled. See `RegexCompileOption`.
+    Neither the order of the options nor a repeated option has any effect. A
+    pattern that compiles without options can fail to compile with them:
+    `RegexCaseless` can make a long pattern too large for PCRE2 to compile.
     """
-    _pattern = _Compile(from)
+    _pattern = _Compile(from, _CompileOptions.bits(options))
 
     if _pattern.is_null() then
       error
@@ -151,14 +215,14 @@ class Regex
     but reject that option, so the context is used only when a plain compile
     fails.
     """
-    _pattern = _Compile(from)
+    _pattern = _Compile(from, 0)
 
     if _pattern.is_null() then
       let ccontext = @pcre2_compile_context_create_8(Pointer[U8])
       if not ccontext.is_null() then
         @pcre2_set_compile_extra_options_8(
           ccontext, _PCRE2.extra_allow_lookaround_bsk())
-        _pattern = _Compile(from, ccontext)
+        _pattern = _Compile(from, 0, ccontext)
         @pcre2_compile_context_free_8(ccontext)
       end
     end
@@ -177,12 +241,17 @@ class Regex
     The iterator returns empty matches too. After an empty match, the next
     match cannot be another empty match at the same offset. The matches are
     undefined for a pattern that uses `\K` inside a lookaround.
+
+    The `RegexAnchored` and `RegexEndAnchored` options apply to every search
+    that the iterator makes. Each search after the first starts where the
+    previous match ended.
     """
     MatchIterator(this, subject)
 
   fun eq(subject: ByteSeq box): Bool =>
     """
-    Return true on a successful match, false otherwise.
+    Return true on a successful match, false otherwise. The search starts at
+    the start of the subject.
     """
     try
       let m = _match(subject, 0, 0)?
@@ -194,7 +263,8 @@ class Regex
 
   fun ne(subject: ByteSeq box): Bool =>
     """
-    Return false on a successful match, true otherwise.
+    Return false on a successful match, true otherwise. The search starts at
+    the start of the subject.
     """
     not eq(subject)
 
@@ -218,6 +288,15 @@ class Regex
     Perform a match on the subject, starting at the given offset, and create
     a new string using the value as a replacement for what was matched. Raise
     an error if there is no match.
+
+    The `RegexAnchored` and `RegexEndAnchored` options apply to the search,
+    and to each search of a global replace.
+
+    A global replace with a pattern that can match an empty string gives
+    different results on different PCRE2 versions when each match must start
+    where the search starts, as with `RegexAnchored` or `\G`. For example,
+    with `RegexAnchored`, replacing `a*` with `X` in `"baa"` gives `"Xbaa"`
+    with PCRE2 10.49 and `"XbXX"` with PCRE2 10.42.
     """
     if _pattern.is_null() then
       error
@@ -274,6 +353,10 @@ class Regex
     including a match that `\K` makes empty. When the subject ends with a
     match, the result has no empty piece after it. The result is undefined for
     a pattern that uses `\K` inside a lookaround.
+
+    The `RegexAnchored` and `RegexEndAnchored` options apply to every search
+    that `split` makes. The first search starts at `offset`, and each search
+    after the first starts where the previous match ended.
     """
     if _pattern.is_null() then
       error
@@ -332,6 +415,15 @@ class Regex
 
   fun _jit_active(): Bool =>
     _jit
+
+  fun _arg_options(): U32 =>
+    """
+    Returns the options the pattern was compiled with. Returns 0 after
+    `dispose`.
+    """
+    var options: U32 = 0
+    @pcre2_pattern_info_8(_pattern, _PCRE2.info_argoptions(), addressof options)
+    options
 
   fun _match(subject: ByteSeq box, offset: USize, options: U32)
     : Pointer[_Match] ?

@@ -17,7 +17,7 @@ Production ready.
 
 ## Dependencies
 
-`regex` requires the libpcre2 library in order to operate. You'll need to install it within your environment of choice, either via your package manager or from source.
+`regex` requires the libpcre2 library, version 10.30 or later, in order to operate. You'll need to install it within your environment of choice, either via your package manager or from source. On Linux, macOS and the BSDs, `pcre2-config --version` prints the installed version. On Windows, `corral fetch` or `.\make.ps1 libs` downloads and builds a supported version.
 
 ### Installing on APT based Linux distributions
 
