@@ -43,7 +43,13 @@ use "lib:pcre2-8"
 use @pcre2_compile_8[Pointer[_Pattern]](
   pattern: Pointer[U8] tag, size: USize, options: U32,
   errcode: Pointer[I32] tag, offset: Pointer[USize],
-  ccontext: Pointer[U8])
+  ccontext: Pointer[_CompileContext] tag)
+use @pcre2_compile_context_create_8[Pointer[_CompileContext]](
+  gcontext: Pointer[U8])
+use @pcre2_set_compile_extra_options_8[I32](
+  ccontext: Pointer[_CompileContext] tag, extra_options: U32)
+use @pcre2_compile_context_free_8[None](
+  ccontext: Pointer[_CompileContext] tag)
 use @pcre2_jit_compile_8[I32](
   code: Pointer[_Pattern] tag, options: U32)
 use @pcre2_code_free_8[None](
@@ -71,12 +77,51 @@ use @pcre2_substring_number_from_name[I32](
   code: Pointer[_Pattern] tag, name: Pointer[U8] tag)
 
 primitive _Pattern
+primitive _CompileContext
 
 primitive _PCRE2
   fun utf(): U32 => 0x00080000                // PCRE2_UTF
   fun substitute_global(): U32 => 0x00000100  // PCRE2_SUBSTITUTE_GLOBAL
   fun not_empty(): U32 => 0x00000004          // PCRE2_NOTEMPTY
+  fun not_empty_atstart(): U32 => 0x00000008  // PCRE2_NOTEMPTY_ATSTART
   fun err_no_memory(): I32 => -48             // PCRE2_ERROR_NOMEMORY
+
+  fun extra_allow_lookaround_bsk(): U32 =>
+    0x00000040 // PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK
+
+primitive _Compile
+  fun apply(
+    from: ByteSeq box,
+    ccontext: Pointer[_CompileContext] tag = Pointer[_CompileContext])
+    : Pointer[_Pattern]
+  =>
+    """
+    Compile `from` in UTF mode. Returns a null pointer for an invalid pattern.
+    """
+    var err: I32 = 0
+    var erroffset: USize = 0
+    @pcre2_compile_8(
+      from.cpointer(),
+      from.size(),
+      _PCRE2.utf(),
+      addressof err,
+      addressof erroffset,
+      ccontext)
+
+primitive _NextCharBoundary
+  fun apply(subject: ByteSeq box, offset: USize): USize =>
+    """
+    Returns the first offset after `offset` that is the start of a UTF-8
+    character or is at or past the end of the subject. For an `offset` at
+    the end of the subject, the result is one past the end.
+    """
+    var i = offset + 1
+    try
+      while (i < subject.size()) and ((subject(i)? and 0xC0) == 0x80) do
+        i = i + 1
+      end
+    end
+    i
 
 class Regex
   """
@@ -90,18 +135,33 @@ class Regex
     """
     Compile a regular expression. Raises an error for an invalid expression.
     """
-    let opt: U32 = _PCRE2.utf()
-    var err: I32 = 0
-    var erroffset: USize = 0
+    _pattern = _Compile(from)
 
-    _pattern =
-      @pcre2_compile_8(
-        from.cpointer(),
-        from.size(),
-        _PCRE2.utf(),
-        addressof err,
-        addressof erroffset,
-        Pointer[U8])
+    if _pattern.is_null() then
+      error
+    end
+
+    _jit = jit and (@pcre2_jit_compile_8(_pattern, 1) == 0)
+
+  new _create_allow_lookaround_bsk(from: ByteSeq box, jit: Bool) ? =>
+    """
+    Compile a regular expression that may use `\K` inside a lookaround.
+    PCRE2 10.38 and later reject such a pattern unless a compile context sets
+    PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK. PCRE2 10.30 to 10.37 accept the pattern
+    but reject that option, so the context is used only when a plain compile
+    fails.
+    """
+    _pattern = _Compile(from)
+
+    if _pattern.is_null() then
+      let ccontext = @pcre2_compile_context_create_8(Pointer[U8])
+      if not ccontext.is_null() then
+        @pcre2_set_compile_extra_options_8(
+          ccontext, _PCRE2.extra_allow_lookaround_bsk())
+        _pattern = _Compile(from, ccontext)
+        @pcre2_compile_context_free_8(ccontext)
+      end
+    end
 
     if _pattern.is_null() then
       error
@@ -113,6 +173,10 @@ class Regex
     """
     Creates a match iterator from the regular expression that will iterate
     over the supplied subject returning matches.
+
+    The iterator returns empty matches too. After an empty match, the next
+    match cannot be another empty match at the same offset. The matches are
+    undefined for a pattern that uses `\K` inside a lookaround.
     """
     MatchIterator(this, subject)
 
@@ -204,6 +268,12 @@ class Regex
     """
     Split subject by non-empty occurrences of this pattern, returning a list
     of the substrings.
+
+    Each piece ends where a match starts. For a pattern that uses `\K`, that
+    is the start of the reported match. An empty match is not used to split,
+    including a match that `\K` makes empty. When the subject ends with a
+    match, the result has no empty piece after it. The result is undefined for
+    a pattern that uses `\K` inside a lookaround.
     """
     if _pattern.is_null() then
       error
@@ -214,11 +284,19 @@ class Regex
 
     try
       while off < subject.size() do
-        let m' = _match(subject, off, _PCRE2.not_empty())?
-        let m = Match._create(subject, m')
-        let off' = m.start_pos()
-        out.push(subject.substring(off.isize(), off'.isize()))
-        off = m.end_pos() + 1
+        let m =
+          Match._create(
+            subject,
+            _match(subject, off, _PCRE2.not_empty())?)
+        let match_start = m._ovector(0)
+        let match_end = m._ovector(1)
+        out.push(subject.substring(off.isize(), match_start.isize()))
+        off =
+          if match_end > off then
+            match_end
+          else
+            _NextCharBoundary(subject, off)
+          end
       end
     else
       out.push(subject.substring(off.isize()))
@@ -248,6 +326,12 @@ class Regex
       @pcre2_code_free_8(_pattern)
       _pattern = Pointer[_Pattern]
     end
+
+  fun _disposed(): Bool =>
+    _pattern.is_null()
+
+  fun _jit_active(): Bool =>
+    _jit
 
   fun _match(subject: ByteSeq box, offset: USize, options: U32)
     : Pointer[_Match] ?
