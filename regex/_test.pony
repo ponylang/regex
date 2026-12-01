@@ -23,6 +23,7 @@ actor \nodoc\ Main is TestList
     test(_TestMatchesEmptyPattern)
     test(_TestMatchesInvariants)
     test(_TestMatchPositions)
+    test(_TestMatchEndPosExclusive)
     test(_TestSplitBoundaries)
     test(_TestSplitLookaroundKeep)
     test(_TestSplitIteratorOracle)
@@ -84,8 +85,10 @@ primitive \nodoc\ _CheckAttempt
 primitive \nodoc\ _Iterate
   """
   Drains `it` and returns each match as "start,end". Fails the test when
-  has_next and next disagree, or when the count exceeds 2 * size + 2 (at most
-  two matches start at each offset).
+  has_next and next disagree, when the count exceeds 2 * size + 2 (at most two
+  matches start at each offset), when the next attempt starts past the end of
+  the subject or inside a character, or when `end_pos_exclusive()` differs
+  from the start plus the size of the matched text.
   """
   fun apply(
     h: TestHelper,
@@ -110,7 +113,14 @@ primitive \nodoc\ _Iterate
         end
       _CheckAttempt(h, it, subject, what)?
       let s = m.start_pos()
-      out.push(s.string() + "," + (s + m(0)?.size()).string())
+      let e = s + m(0)?.size()
+      let finish = m.end_pos_exclusive()
+      if finish != e then
+        h.fail(what + ": end_pos_exclusive " + finish.string() + " at " +
+          s.string() + ", expected " + e.string())
+        error
+      end
+      out.push(s.string() + "," + e.string())
     end
     let extra = try it.next()?; true else false end
     if extra then
@@ -324,6 +334,12 @@ primitive \nodoc\ _LookaroundInvariants
           h.fail(what + ": bad start " + start.string())
           error
         end
+        let finish = m.end_pos_exclusive()
+        let finish_ok = _OnBoundary(subject, finish)
+        if not ((finish <= subject.size()) and finish_ok) then
+          h.fail(what + ": bad end " + finish.string())
+          error
+        end
         let text: String = m(0)?
         h.assert_true(_ValidUtf8(text), what + ": invalid UTF-8 text")
         seq.push(start.string() + ":" + text)
@@ -475,6 +491,51 @@ class \nodoc\ iso _TestMatchesInvariants is UnitTest
           end
         end
       end
+    end
+
+class \nodoc\ iso _TestMatchEndPosExclusive is UnitTest
+  """
+  end_pos_exclusive is where the match ends. When `\K` inside a lookahead
+  makes a match end before it starts, end_pos_exclusive is less than
+  start_pos.
+  """
+  fun name(): String => "regex/Match.end_pos_exclusive"
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let j: String = "jit=" + jit.string()
+      let r1 = Regex("b+", jit)?
+      _CheckJit(h, r1, jit)
+      let m1 = r1("abbc")?
+      h.assert_eq[USize](1, m1.start_pos(), j)
+      h.assert_eq[USize](3, m1.end_pos_exclusive(), j)
+
+      let r2 = Regex("x?", jit)?
+      _CheckJit(h, r2, jit)
+      h.assert_eq[USize](0, r2("ab")?.end_pos_exclusive(), j)
+      h.assert_eq[USize](1, r2("ab", 1)?.end_pos_exclusive(), j)
+      h.assert_eq[USize](2, r2("ab", 2)?.end_pos_exclusive(), j)
+
+      let r3 = Regex("a\\Kb", jit)?
+      _CheckJit(h, r3, jit)
+      let m3 = r3("xab")?
+      h.assert_eq[USize](2, m3.start_pos(), j)
+      h.assert_eq[USize](3, m3.end_pos_exclusive(), j)
+
+      let r4 = Regex("é", jit)?
+      _CheckJit(h, r4, jit)
+      let m4 = r4("aéb")?
+      h.assert_eq[USize](1, m4.start_pos(), j)
+      h.assert_eq[USize](3, m4.end_pos_exclusive(), j)
+      h.assert_eq[USize](2, m4.end_pos(), j)
+
+      // With `\K` inside a lookahead, PCRE2 reports a match that ends before
+      // it starts. Only that order is part of the end_pos_exclusive contract,
+      // so only the order is checked.
+      let r5 = Regex._create_allow_lookaround_bsk("(?=ab\\K)", jit)?
+      _CheckJit(h, r5, jit)
+      let m5 = r5("abab")?
+      h.assert_true(m5.end_pos_exclusive() < m5.start_pos(), j)
     end
 
 class \nodoc\ iso _TestMatchPositions is UnitTest
