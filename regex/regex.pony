@@ -292,11 +292,10 @@ class Regex
     The `RegexAnchored` and `RegexEndAnchored` options apply to the search,
     and to each search of a global replace.
 
-    A global replace with a pattern that can match an empty string gives
-    different results on different PCRE2 versions when each match must start
-    where the search starts, as with `RegexAnchored` or `\G`. For example,
-    with `RegexAnchored`, replacing `a*` with `X` in `"baa"` gives `"Xbaa"`
-    with PCRE2 10.49 and `"XbXX"` with PCRE2 10.42.
+    A global replace with a pattern that can match an empty string can give
+    different results with PCRE2 10.46 and earlier than with PCRE2 10.47 and
+    later. For example, with `RegexAnchored`, replacing `a*` with `X` in
+    `"baa"` gives `"XbXX"` with PCRE2 10.46 and `"Xbaa"` with PCRE2 10.47.
     """
     if _pattern.is_null() then
       error
