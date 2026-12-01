@@ -45,11 +45,24 @@ class Match
     """
     Returns the byte offset in the subject of the last byte of the match.
     For an empty match, the result is `start_pos() - 1`, which wraps to
-    `USize.max_value()` when the match is at offset 0.
+    `USize.max_value()` when the match is at offset 0. For a match that can be
+    empty, `end_pos_exclusive()` gives the end without wrapping.
     """
     var len = USize(0)
     @pcre2_substring_length_bynumber_8(_match, U32(0), addressof len)
     start_pos() + (len - 1)
+
+  fun end_pos_exclusive(): USize =>
+    """
+    Returns the byte offset in the subject where the match ends. The match is
+    the bytes from `start_pos()` up to, but not including,
+    `end_pos_exclusive()`, so for an empty match the two are equal.
+
+    For a pattern that uses `\K` inside a lookaround, `end_pos_exclusive()` can
+    be less than `start_pos()`. Use `apply(0)?.size()` for the length of the
+    match, not the difference of the two offsets.
+    """
+    _ovector(1)
 
   fun _ovector(i: USize): USize =>
     """
