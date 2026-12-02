@@ -78,3 +78,9 @@ When `jit` is `true`, matching now rejects invalid UTF-8 subjects and out-of-ran
 
 `Regex.matches` and `Regex.split` previously took quadratic time on long subjects with many matches when JIT was disabled or unavailable (such as on Windows). They no longer slow down quadratically as the number of matches grows.
 
+## Fix JIT stack limit failures on backtracking patterns
+
+`Regex` matching and replacement no longer fail on backtracking patterns when `jit` is `true` and backtracking exceeds the JIT stack limit.
+
+Previously, `eq`, `ne`, `apply`, `matches`, `split`, and `replace` treated subjects with around 1,000 repetitions as non-matching for patterns such as `(a|b)*c` and `^(\w+\s?)*$` when `jit` was `true`, even though the same calls matched when `jit` was `false`. These methods now return the same result whether `jit` is `true` or `false`.
+
