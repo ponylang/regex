@@ -9,6 +9,7 @@ All notable changes to this library will be documented in this file. This projec
 - Fix `matches` on empty matches, and match positions for patterns that use `\K` ([PR #100](https://github.com/ponylang/regex/pull/100))
 - Fix `Regex.index` failing to link ([PR #117](https://github.com/ponylang/regex/pull/117))
 - Fix `Regex.split` holding match data until garbage collection ([PR #118](https://github.com/ponylang/regex/pull/118))
+- Fix `(*NO_JIT)` matching, JIT UTF-8 and offset checks, and slow `matches` and `split` ([PR #120](https://github.com/ponylang/regex/pull/120))
 
 ### Added
 
