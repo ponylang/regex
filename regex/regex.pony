@@ -81,6 +81,23 @@ To require that a whole subject matches, use both `RegexAnchored` and
 newline at the end, and so does `\A...\Z`. In a pattern, `\z` matches only
 at the very end of the subject.
 
+## Escaping literal text
+
+Use `RegexEscape.pattern` to match untrusted or run-time text literally, or to
+embed literal text inside a larger pattern. Do not wrap untrusted text in
+`\Q...\E`: any `\E` in the input ends the quote early, and PCRE2 parses the
+remaining text as pattern syntax.
+
+```pony
+let literal = Regex(
+  RegexEscape.pattern(user_text)
+  where options = [RegexAnchored; RegexEndAnchored])?
+
+let prefixed = Regex("\\A" + RegexEscape.pattern(prefix) + "\\d+\\z")?
+```
+
+`RegexEscape.pattern` escapes for `Regex` patterns only, not for `Regex.replace`
+replacement strings.
 """
 
 use "lib:pcre2-8"

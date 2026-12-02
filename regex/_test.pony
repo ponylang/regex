@@ -66,6 +66,9 @@ actor \nodoc\ Main is TestList
     test(_TestInvalidUtf8AndOffset)
     test(_TestJitStackLimit)
     test(_TestGlobalReplaceConsistency)
+    test(_TestRegexEscape)
+    test.property(_TestRegexEscapeRoundTripProp)
+    test.property(_TestRegexEscapeUtf8ValidityProp)
     ifdef windows and x86 then
       test(_TestWindowsJit)
     end
@@ -80,7 +83,7 @@ primitive \nodoc\ _CheckJit
   """
   A pattern compiled with RegexEndAnchored never uses JIT.
   """
-  fun apply(h: TestHelper, r: Regex box, jit: Bool) =>
+  fun apply(h: (TestHelper | PropertyHelper), r: Regex box, jit: Bool) =>
     if _JitAvailable() then
       let end_anchored =
         (r._arg_options() and _OptionBits(RegexEndAnchored)) != 0
@@ -2294,4 +2297,512 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
     @pcre2_general_context_free_8(gctx)
     if not alloc_ok then
       error
+    end
+
+class \nodoc\ iso _TestRegexEscape is UnitTest
+  fun name(): String => "regex/RegexEscape"
+
+  fun apply(h: TestHelper) ? =>
+    let payloads: Array[String] val =
+      [ "secret\\E|.*"
+        "\\Qliteral\\E|.*"
+        "(*ACCEPT)"
+        "\\C"
+        "(a+)+$"
+        "(?x) a # comment\n b"
+        "[a-z]{1,3}^$.*+?()|\\" ]
+    for payload in payloads.values() do
+      let escaped = RegexEscape.pattern(payload)
+      h.assert_false(escaped.contains("\0"), "no raw NUL: " + payload)
+      h.assert_true(_ValidUtf8(escaped), "valid UTF-8: " + payload)
+
+      let r_opt =
+        Regex(escaped where options = [RegexAnchored; RegexEndAnchored])?
+      h.assert_true(r_opt == payload, "anchored match: " + payload)
+      h.assert_false(r_opt == "anything", "anchored reject anything")
+      h.assert_false(r_opt == (payload + "\n"), "anchored reject newline")
+      r_opt.dispose()
+
+      for jit in [true; false].values() do
+        let r = Regex("\\A" + escaped + "\\z", jit)?
+        _CheckJit(h, r, jit)
+        h.assert_true(r == payload, "jit match: " + payload)
+        h.assert_false(r == "anything", "jit reject anything")
+        h.assert_false(r == (payload + "\n"), "jit reject newline")
+        r.dispose()
+      end
+    end
+
+    let modes: Array[String] val =
+      [ ""
+        "(?x)"
+        "(?xx)"
+        "(*UCP)"
+        "(*UCP)(?x)"
+        "(*UCP)(?xx)" ]
+    var code: U8 = 0
+    while code < 128 do
+      let subj = String.from_array(recover val [code] end)
+      let other =
+        String.from_array(
+          recover val [if code == 'x' then 'y' else 'x' end] end)
+      let escaped = RegexEscape.pattern(subj)
+      h.assert_false(escaped.contains("\0"), "ASCII no raw NUL")
+
+      for mode in modes.values() do
+        let r_opt =
+          Regex(
+            mode + escaped
+            where options = [RegexAnchored; RegexEndAnchored])?
+        h.assert_true(
+          r_opt == subj, "ASCII opt match " + code.string() + " " + mode)
+        h.assert_false(
+          r_opt == other, "ASCII opt reject " + code.string() + " " + mode)
+        r_opt.dispose()
+
+        for jit in [true; false].values() do
+          let r = Regex(mode + "\\A" + escaped + "\\z", jit)?
+          _CheckJit(h, r, jit)
+          h.assert_true(
+            r == subj, "ASCII jit match " + code.string() + " " + mode)
+          h.assert_false(
+            r == other, "ASCII jit reject " + code.string() + " " + mode)
+          r.dispose()
+        end
+      end
+      code = code + 1
+    end
+
+    let nul_cases: Array[(String, String)] val =
+      [ ("a\0b", "ab")
+        ("\0", "x")
+        ("\00", "\0")
+        ("\0a", "\x0a")
+        ("\0F", "\x0f")
+        ("\0{", "\0x") ]
+    let has_nul_verb =
+      try
+        let probe = Regex("(*NUL)a")?
+        probe.dispose()
+        true
+      else
+        false
+      end
+    for (s, bad) in nul_cases.values() do
+      let escaped = RegexEscape.pattern(s)
+      h.assert_false(escaped.contains("\0"), "NUL case must not hold raw NUL")
+      for jit in [true; false].values() do
+        for mode in [""; "(?x)"].values() do
+          let r = Regex(mode + "\\A" + escaped + "\\z", jit)?
+          _CheckJit(h, r, jit)
+          h.assert_true(r == s, "NUL match")
+          h.assert_false(r == bad, "NUL reject")
+          r.dispose()
+        end
+        if has_nul_verb then
+          let rn = Regex("(*NUL)(?x)\\A" + escaped + "\\z", jit)?
+          _CheckJit(h, rn, jit)
+          h.assert_true(rn == s, "(*NUL) match")
+          h.assert_false(rn == bad, "(*NUL) reject")
+          rn.dispose()
+        end
+      end
+    end
+
+    // Unicode code points including (?x) Unicode whitespace, combining mark,
+    // and UTF-8 lead-byte range boundaries.
+    let unicode_cases: Array[String] val =
+      [ "\u0080"
+        "\u0085"
+        "\u00E9"
+        "\u07FF"
+        "\u0800"
+        "\u200E"
+        "\u200F"
+        "\u2028"
+        "\u2029"
+        "\u20AC"
+        "\uD7FF"
+        "\uE000"
+        "\uFFFD"
+        "\uFFFF"
+        "\U010000"
+        "\U01F600"
+        "\U10FFFF"
+        "e\u0301" ]
+    for u in unicode_cases.values() do
+      let escaped = RegexEscape.pattern(u)
+      h.assert_true(_ValidUtf8(escaped), "Unicode valid UTF-8")
+      for mode in modes.values() do
+        let r_opt =
+          Regex(
+            mode + escaped
+            where options = [RegexAnchored; RegexEndAnchored])?
+        h.assert_true(r_opt == u, "Unicode opt match " + mode)
+        h.assert_false(r_opt == "x", "Unicode opt reject x " + mode)
+        r_opt.dispose()
+
+        for jit in [true; false].values() do
+          let r = Regex(mode + "\\A" + escaped + "\\z", jit)?
+          _CheckJit(h, r, jit)
+          h.assert_true(r == u, "Unicode match " + mode)
+          h.assert_false(r == "x", "Unicode reject x " + mode)
+          r.dispose()
+        end
+      end
+      let r_ci =
+        Regex(
+          escaped
+          where options = [RegexCaseless; RegexAnchored; RegexEndAnchored])?
+      h.assert_true(r_ci == u, "Unicode caseless match")
+      h.assert_false(r_ci == "x", "Unicode caseless reject x")
+      r_ci.dispose()
+    end
+
+    let r_ucase =
+      Regex(
+        RegexEscape.pattern("\u00E9")
+        where options = [RegexCaseless; RegexAnchored; RegexEndAnchored])?
+    h.assert_true(r_ucase == "\u00C9", "Unicode caseless folds e-acute")
+    h.assert_false(r_ucase == "e", "Unicode caseless rejects plain e")
+    r_ucase.dispose()
+
+    for jit in [true; false].values() do
+      let r_ucase_jit =
+        Regex(
+          "\\A" + RegexEscape.pattern("\u00E9") + "\\z",
+          jit
+          where options = [RegexCaseless])?
+      _CheckJit(h, r_ucase_jit, jit)
+      h.assert_true(r_ucase_jit == "\u00C9", "Unicode caseless jit match")
+      h.assert_false(r_ucase_jit == "e", "Unicode caseless jit reject")
+      r_ucase_jit.dispose()
+
+      let r_ls =
+        Regex("(?x)\\Aa" + RegexEscape.pattern("\u2028") + "b\\z", jit)?
+      _CheckJit(h, r_ls, jit)
+      h.assert_true(r_ls == "a\u2028b", "(?x) U+2028 matches literal")
+      h.assert_false(r_ls == "ab", "(?x) U+2028 must not skip U+2028")
+      r_ls.dispose()
+    end
+
+    let invalid_cases: Array[Array[U8] val] val =
+      [ recover val [0x80] end
+        recover val [0xBF] end
+        recover val [0xC0] end
+        recover val [0xC1] end
+        recover val [0xC2] end
+        recover val [0xC0; 0xAF] end
+        recover val [0xE2; 0x80] end
+        recover val [0xE0; 0x80; 0xAF] end
+        recover val [0xED; 0xA0; 0x80] end
+        recover val [0xED; 0xBF; 0xBF] end
+        recover val [0xF0; 0x9F; 0x98] end
+        recover val [0xF0; 0x80; 0x80; 0xAF] end
+        recover val [0xF4; 0x90; 0x80; 0x80] end
+        recover val [0xF5] end
+        recover val [0xFF] end
+        recover val [0xC3; 'a'; 0xA9] end ]
+    for bad in invalid_cases.values() do
+      let escaped = RegexEscape.pattern(bad)
+      h.assert_false(_ValidUtf8(escaped), "invalid UTF-8 stayed invalid")
+      h.assert_error({() ? => Regex(escaped)? }, "Regex rejects invalid UTF-8")
+      let with_prefix: String = "a" + escaped
+      h.assert_error({() ? => Regex(with_prefix)? }, "prefix + invalid")
+      let with_suffix: String = escaped + "a"
+      h.assert_error({() ? => Regex(with_suffix)? }, "invalid + suffix")
+      let with_unicode: String = escaped + "\u00E9"
+      h.assert_error({() ? => Regex(with_unicode)? }, "invalid + unicode")
+    end
+
+    let split_pairs: Array[(Array[U8] val, Array[U8] val)] val =
+      [ (recover val [0xC3] end, recover val [0xA9] end)
+        (recover val [0xE2] end, recover val [0x80; 0xA8] end)
+        (recover val [0xE2; 0x80] end, recover val [0xA8] end)
+        (recover val [0xF0; 0x9F] end, recover val [0x98; 0x80] end) ]
+    for (left, right) in split_pairs.values() do
+      let fused: String = RegexEscape.pattern(left) + RegexEscape.pattern(right)
+      h.assert_false(_ValidUtf8(fused), "split halves must not fuse")
+      h.assert_error({() ? => Regex(fused)? }, "Regex rejects split halves")
+    end
+
+    let empty_esc = RegexEscape.pattern("")
+    h.assert_eq[String]("", empty_esc, "empty input returns empty string")
+    let r_empty_opt =
+      Regex(empty_esc where options = [RegexAnchored; RegexEndAnchored])?
+    h.assert_true(r_empty_opt == "", "empty opt matches empty")
+    h.assert_false(r_empty_opt == "a", "empty opt rejects a")
+    r_empty_opt.dispose()
+    for jit in [true; false].values() do
+      let r_empty = Regex("\\A" + empty_esc + "\\z", jit)?
+      _CheckJit(h, r_empty, jit)
+      h.assert_true(r_empty == "", "empty jit matches empty")
+      h.assert_false(r_empty == "a", "empty jit rejects a")
+      r_empty.dispose()
+    end
+
+    let s_val: String = "a.b\0\u00E9"
+    let s_ref = String .> append(s_val)
+    let a_val: Array[U8] val = s_val.array()
+    let a_ref = Array[U8] .> append(a_val)
+    let e_val = RegexEscape.pattern(s_val)
+    h.assert_eq[String](e_val, RegexEscape.pattern(s_ref), "String ref")
+    h.assert_eq[String](e_val, RegexEscape.pattern(a_val), "Array[U8] val")
+    h.assert_eq[String](e_val, RegexEscape.pattern(a_ref), "Array[U8] ref")
+
+    let all_opts_lit = RegexEscape.pattern("^Hello.World$\nLine2")
+    let r_all_opts =
+      Regex(
+        all_opts_lit
+        where options =
+          [ RegexCaseless
+            RegexMultiline
+            RegexDotAll
+            RegexAnchored
+            RegexEndAnchored ])?
+    h.assert_true(r_all_opts == "^hello.world$\nline2", "all options match")
+    h.assert_false(r_all_opts == "hello.world\nline2", "all options anchors")
+    h.assert_false(r_all_opts == "^helloXworld$\nline2", "all options dot")
+    r_all_opts.dispose()
+
+    for jit in [true; false].values() do
+      let r_opts_jit =
+        Regex(
+          "\\A" + all_opts_lit + "\\z",
+          jit
+          where options = [RegexCaseless; RegexMultiline; RegexDotAll])?
+      _CheckJit(h, r_opts_jit, jit)
+      h.assert_true(r_opts_jit == "^hello.world$\nline2", "opts jit match")
+      h.assert_false(r_opts_jit == "hello.world\nline2", "opts jit anchors")
+      h.assert_false(r_opts_jit == "^helloXworld$\nline2", "opts jit dot")
+      r_opts_jit.dispose()
+    end
+
+    let r_pref = Regex("\\A" + RegexEscape.pattern("foo.bar:") + "\\d+\\z")?
+    h.assert_true(r_pref == "foo.bar:42", "prefix+digits match")
+    h.assert_false(r_pref == "fooXbar:42", "prefix+digits literal dot")
+    r_pref.dispose()
+
+    let alts = [RegexEscape.pattern("a+b"); RegexEscape.pattern("c*d")]
+    let r_alt =
+      Regex(
+        "|".join(alts.values())
+        where options = [RegexAnchored; RegexEndAnchored])?
+    h.assert_true(r_alt == "a+b", "alt 1")
+    h.assert_true(r_alt == "c*d", "alt 2")
+    h.assert_false(r_alt == "aaab", "alt literal +")
+    r_alt.dispose()
+
+    let r_quant =
+      Regex(
+        "(?:" + RegexEscape.pattern("a.b") + ")+"
+        where options = [RegexAnchored; RegexEndAnchored])?
+    h.assert_true(r_quant == "a.ba.b", "grouped quantifier")
+    h.assert_false(r_quant == "a.bb", "grouped quantifier rejects a.bb")
+    r_quant.dispose()
+
+    let r_backref = Regex("\\A(a)\\g{1}" + RegexEscape.pattern("0") + "\\z")?
+    h.assert_true(r_backref == "aa0", "\\g{1} + escaped digit")
+    h.assert_false(r_backref == "a\x08", "\\g{1} does not form \\10")
+    r_backref.dispose()
+
+    let r_trail_bs = Regex("\\A" + RegexEscape.pattern("a\\") + "$")?
+    h.assert_true(r_trail_bs == "a\\", "trailing backslash matches a\\")
+    h.assert_false(r_trail_bs == "a$", "trailing backslash rejects a$")
+    h.assert_false(r_trail_bs == "a\\$", "trailing backslash rejects a\\$")
+    r_trail_bs.dispose()
+
+primitive \nodoc\ _UnicodeScalarGen
+  fun apply(): Generator[String] =>
+    let cp_gen =
+      Generators.frequency[U32](
+        [ (2, Generators.u32(0x0080, 0x07FF))
+          (2, Generators.u32(0x0800, 0xD7FF))
+          (2, Generators.u32(0xE000, 0xFFFF))
+          (2, Generators.u32(0x10000, 0x10FFFF)) ])
+    cp_gen.map[String]({(cp: U32): String =>
+      let buf = recover String(4) end
+      buf.push_utf32(cp)
+      consume buf
+    })
+
+class \nodoc\ iso _TestRegexEscapeRoundTripProp is Property[String]
+  fun name(): String => "regex/RegexEscape/round_trip"
+
+  fun gen(): Generator[String] =>
+    let specials: Array[String] val =
+      [ "."; "*"; "+"; "?"; "\\"; "\\E"; "\\Q"; "\\C"
+        "("; ")"; "["; "]"; "{"; "}"; "^"; "$"; "|"
+        "#"; " "; "\t"; "\n"; "\r"; "\0"; "_"; "-"; ":"
+        "\u0085"; "\u200E"; "\u200F"; "\u2028"; "\u2029"
+        "\u00E9"; "\u20AC"; "\U01F600"; "e\u0301" ]
+    let alnums: Array[String] val =
+      [ "a"; "z"; "A"; "Z"; "0"; "9"; "x"; "y" ]
+    let ascii_gen =
+      Generators.u8(0, 127).map[String]({(b: U8): String =>
+        String.from_array(recover val [b] end)
+      })
+    let chunk_gen =
+      Generators.frequency[String](
+        [ (5, Generators.one_of[String](specials))
+          (3, Generators.one_of[String](alnums))
+          (2, ascii_gen)
+          (3, _UnicodeScalarGen()) ])
+    Generators.array_of[String](chunk_gen where from = 0, to = 16)
+      .map[String]({(parts: Array[String]): String =>
+        let out = recover String end
+        for p in parts.values() do
+          out.append(p)
+        end
+        consume out
+      })
+
+  fun ref property(s: String, h: PropertyHelper) ? =>
+    let escaped = RegexEscape.pattern(s)
+    h.assert_false(escaped.contains("\0"), "escaped contains raw NUL")
+    h.assert_true(_ValidUtf8(escaped), "escaped is not valid UTF-8")
+
+    let longer: String = s + "x"
+    let mutations = Array[String]
+    let runes = Array[U32]
+    for cp in s.runes() do
+      runes.push(cp)
+    end
+    if runes.size() > 0 then
+      var idx: USize = 0
+      while idx < runes.size() do
+        let buf = recover String(s.size()) end
+        var j: USize = 0
+        while j < runes.size() do
+          let cp = runes(j)?
+          if j == idx then
+            buf.push(if cp == 'x' then 'y' else 'x' end)
+          else
+            buf.push_utf32(cp)
+          end
+          j = j + 1
+        end
+        mutations.push(consume buf)
+        idx = idx + 1
+      end
+    else
+      mutations.push("x")
+    end
+
+    let modes: Array[String] val = [""; "(?x)"; "(?xx)"; "(*UCP)"]
+    for mode in modes.values() do
+      let r_opt =
+        Regex(mode + escaped where options = [RegexAnchored; RegexEndAnchored])?
+      h.assert_true(r_opt == s, "opt match failed in " + mode)
+      h.assert_false(r_opt == longer, "opt matched longer in " + mode)
+      for mutated in mutations.values() do
+        h.assert_false(r_opt == mutated, "opt matched mutated in " + mode)
+      end
+      r_opt.dispose()
+
+      for jit in [true; false].values() do
+        let r = Regex(mode + "\\A" + escaped + "\\z", jit)?
+        _CheckJit(h, r, jit)
+        h.assert_true(r == s, "jit match failed in " + mode)
+        h.assert_false(r == longer, "jit matched longer in " + mode)
+        for mutated in mutations.values() do
+          h.assert_false(r == mutated, "jit matched mutated in " + mode)
+        end
+        r.dispose()
+      end
+    end
+
+class \nodoc\ iso _TestRegexEscapeUtf8ValidityProp
+  is Property[(Array[U8] val, Array[U8] val)]
+  fun name(): String => "regex/RegexEscape/utf8_validity"
+
+  fun gen(): Generator[(Array[U8] val, Array[U8] val)] =>
+    let raw_byte_gen =
+      Generators.frequency[U8](
+        [ (1, Generators.unit[U8](0))
+          (3, Generators.u8(1, 0x7F))
+          (4, Generators.u8(0x80, 0xBF))
+          (2, Generators.u8(0xC2, 0xDF))
+          (2, Generators.u8(0xE0, 0xEF))
+          (2, Generators.u8(0xF0, 0xF4))
+          (2, Generators.one_of[U8]([0xC0; 0xC1]))
+          (2, Generators.u8(0xF5, 0xFF)) ])
+    let raw_bytes_gen =
+      Generators.array_of[U8](raw_byte_gen where from = 0, to = 12)
+        .map[Array[U8] val]({(arr: Array[U8]): Array[U8] val => arr.clone() })
+    let valid_chunk_gen =
+      Generators.frequency[String](
+        [ (2, Generators.u8(0, 127).map[String]({(b: U8): String =>
+            String.from_array(recover val [b] end)
+          }))
+          (4, _UnicodeScalarGen()) ])
+    let valid_bytes_gen =
+      Generators.array_of[String](valid_chunk_gen where from = 0, to = 6)
+        .map[Array[U8] val]({(parts: Array[String]): Array[U8] val =>
+          let out = recover String end
+          for p in parts.values() do
+            out.append(p)
+          end
+          let s: String = consume out
+          s.array()
+        })
+    let invalid_samples: Array[Array[U8] val] val =
+      [ recover val [0x80] end
+        recover val [0xC0; 0xAF] end
+        recover val [0xC3] end
+        recover val [0xE0; 0x80; 0xAF] end
+        recover val [0xED; 0xA0; 0x80] end
+        recover val [0xF0; 0x80; 0x80; 0xAF] end
+        recover val [0xF4; 0x90; 0x80; 0x80] end
+        recover val [0xF5] end ]
+    let one_side_gen =
+      Generators.frequency[Array[U8] val](
+        [ (3, valid_bytes_gen)
+          (3, raw_bytes_gen)
+          (2, Generators.one_of[Array[U8] val](invalid_samples)) ])
+    let split_pair_gen =
+      Generators.zip2[String, USize](
+        _UnicodeScalarGen(), Generators.usize(1, 3))
+        .map[(Array[U8] val, Array[U8] val)](
+          {(arg: (String, USize)): (Array[U8] val, Array[U8] val) =>
+            (let s, let raw_cut) = arg
+            let cut = raw_cut.min(s.size() - 1).max(1)
+            let bytes = s.array()
+            let left: Array[U8] val = recover val bytes.slice(0, cut) end
+            let right: Array[U8] val = recover val bytes.slice(cut) end
+            (left, right)
+          })
+    Generators.frequency[(Array[U8] val, Array[U8] val)](
+      [ (4, Generators.zip2[Array[U8] val, Array[U8] val](
+          one_side_gen, one_side_gen))
+        (3, split_pair_gen) ])
+
+  fun ref property(arg1: (Array[U8] val, Array[U8] val), h: PropertyHelper) ? =>
+    (let a, let b) = arg1
+    let va = _ValidUtf8(String.from_array(a))
+    let vb = _ValidUtf8(String.from_array(b))
+    let ea = RegexEscape.pattern(a)
+    let eb = RegexEscape.pattern(b)
+
+    h.assert_false(ea.contains("\0"), "ea contains raw NUL")
+    h.assert_false(eb.contains("\0"), "eb contains raw NUL")
+    h.assert_eq[Bool](va, _ValidUtf8(ea), "UTF-8 validity changed for a")
+    h.assert_eq[Bool](vb, _ValidUtf8(eb), "UTF-8 validity changed for b")
+
+    let joined: String = ea + eb
+    h.assert_eq[Bool](
+      va and vb, _ValidUtf8(joined), "concatenation changed UTF-8 validity")
+
+    if not va then
+      h.assert_error({() ? => Regex(ea)? }, "Regex compiled invalid ea")
+    end
+    if not vb then
+      h.assert_error({() ? => Regex(eb)? }, "Regex compiled invalid eb")
+    end
+    if va and vb then
+      let r = Regex(joined)?
+      r.dispose()
+    else
+      h.assert_error(
+        {() ? => Regex(joined)? }, "Regex compiled invalid ea + eb")
     end
