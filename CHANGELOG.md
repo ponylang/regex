@@ -15,6 +15,7 @@ All notable changes to this library will be documented in this file. This projec
 - Make global `Regex.replace` consistent across PCRE2 versions ([PR #124](https://github.com/ponylang/regex/pull/124))
 - Fix `Match` memory safety after disposal and garbage collection ([PR #123](https://github.com/ponylang/regex/pull/123))
 - Fix `Match.find` truncating capture names at NUL bytes ([PR #132](https://github.com/ponylang/regex/pull/132))
+- Fix `Match.apply` and `Match.find` returning empty arrays for `Array[U8] iso` ([PR #133](https://github.com/ponylang/regex/pull/133))
 
 ### Added
 
