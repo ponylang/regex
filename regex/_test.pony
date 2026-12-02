@@ -59,6 +59,7 @@ actor \nodoc\ Main is TestList
     test(_TestSplitDispose)
     test(_TestSplitReuse)
     test(_TestSplitAllocations)
+    test(_TestNeverBackslashC)
 
 primitive \nodoc\ _JitAvailable
   fun apply(): Bool =>
@@ -921,15 +922,16 @@ primitive \nodoc\ _OptionBits
 
 class \nodoc\ iso _TestCompileOptionBits is UnitTest
   """
-  Each subset of options compiles with exactly its bits and UTF, in forward
-  and reverse order, and with repeats.
+  Each subset of options compiles with exactly its bits, UTF, and
+  NEVER_BACKSLASH_C, in forward and reverse order, and with repeats.
   """
   fun name(): String => "regex/RegexCompileOption/bits"
 
   fun apply(h: TestHelper) ? =>
     let utf: U32 = 0x00080000
+    let never_backslash_c: U32 = 0x00100000
     for subset in _OptionBits.subsets().values() do
-      var expect = utf
+      var expect = utf or never_backslash_c
       for option in subset.values() do
         expect = expect or _OptionBits(option)
       end
@@ -1511,3 +1513,51 @@ class \nodoc\ iso _TestSplitAllocations is UnitTest
 
     @pcre2_compile_context_free_8(cctx)
     @pcre2_general_context_free_8(gctx)
+
+class \nodoc\ iso _TestNeverBackslashC is UnitTest
+  """
+  Patterns using `\C` fail to compile under every option subset and constructor.
+  Literal `\C` forms compile and match.
+  """
+  fun name(): String => "regex/Regex.create/never-backslash-c"
+
+  fun apply(h: TestHelper) ? =>
+    let cctx = @pcre2_compile_context_create_8(Pointer[U8])
+    h.assert_false(cctx.is_null(), "compile context created")
+    for jit in [true; false].values() do
+      h.assert_error(
+        {() ? => Regex._create_with_ccontext("\\C", jit, cctx)? },
+        "with ccontext jit=" + jit.string())
+    end
+    @pcre2_compile_context_free_8(cctx)
+
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      for options in _OptionBits.subsets().values() do
+        let what: String =
+          "bits=" + _CompileOptions.bits(options).string() + tag'
+        h.assert_error({() ? => Regex("\\C", jit, options)? }, what)
+      end
+
+      h.assert_error({() ? => Regex("(\\C)", jit)? }, "group" + tag')
+      h.assert_error({() ? => Regex("a\\Cb", jit)? }, "embedded" + tag')
+      h.assert_error(
+        {() ? => Regex("(?=[\\x{80}-\\x{7FF}])(\\C)(\\C)", jit)? },
+        "lookahead idiom" + tag')
+      h.assert_error(
+        {() ? => Regex._create_allow_lookaround_bsk("\\C", jit)? },
+        "lookaround bsk" + tag')
+
+      let escaped = Regex("\\\\C", jit)?
+      _CheckJit(h, escaped, jit)
+      h.assert_true(escaped == "\\C", "escaped matches literal" + tag')
+      h.assert_false(escaped == "é", "escaped rejects utf8" + tag')
+      escaped.dispose()
+
+      let quoted = Regex("\\Q\\C\\E", jit)?
+      _CheckJit(h, quoted, jit)
+      h.assert_true(quoted == "\\C", "quoted matches literal" + tag')
+      h.assert_false(quoted == "é", "quoted rejects utf8" + tag')
+      quoted.dispose()
+    end

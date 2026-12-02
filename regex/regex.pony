@@ -129,6 +129,7 @@ primitive _CompileContext
 
 primitive _PCRE2
   fun utf(): U32 => 0x00080000                // PCRE2_UTF
+  fun never_backslash_c(): U32 => 0x00100000  // PCRE2_NEVER_BACKSLASH_C
   fun substitute_global(): U32 => 0x00000100  // PCRE2_SUBSTITUTE_GLOBAL
   fun not_empty(): U32 => 0x00000004          // PCRE2_NOTEMPTY
   fun not_empty_atstart(): U32 => 0x00000008  // PCRE2_NOTEMPTY_ATSTART
@@ -146,7 +147,7 @@ primitive _Compile
     : Pointer[_Pattern]
   =>
     """
-    Compile `from` in UTF mode, with the `compile_options` bits set as well.
+    Compile `from` in UTF mode, apply `compile_options`, and reject `\C`.
     Returns a null pointer for an invalid pattern.
     """
     var err: I32 = 0
@@ -154,7 +155,7 @@ primitive _Compile
     @pcre2_compile_8(
       from.cpointer(),
       from.size(),
-      _PCRE2.utf() or compile_options,
+      _PCRE2.utf() or _PCRE2.never_backslash_c() or compile_options,
       addressof err,
       addressof erroffset,
       ccontext)
@@ -191,8 +192,8 @@ class Regex
     """
     Compile a regular expression. Raises an error for an invalid expression.
 
-    The pattern is always compiled in UTF mode. A pattern that is not valid
-    UTF-8 raises an error, whatever the options.
+    `Regex.create` always compiles the pattern in UTF mode. It raises an error
+    when a pattern is not valid UTF-8 or uses `\C`, whatever the options.
 
     `options` changes how the pattern is compiled. See `RegexCompileOption`.
     Neither the order of the options nor a repeated option has any effect. A
