@@ -136,3 +136,7 @@ Calling `Match` methods after `Match.dispose()` or `Regex.dispose()` no longer c
 
 Previously, when a capture name contained a NUL byte (`\0`), `Match.find` truncated the name at the first NUL byte and looked up that prefix instead of raising an error. For example, for a match `m` of `(?<foo>abc)` on `"abc"`, `m.find("foo\0bar")?` and `m.find("foo\0")?` returned `"abc"`. `Match.find` now raises an error whenever the capture name contains a NUL byte.
 
+## Fix `Match.apply` and `Match.find` returning empty arrays for `Array[U8] iso`
+
+Previously, `Match.apply[Array[U8] iso]` and `Match.find[Array[U8] iso]` returned an empty `Array[U8]` even when the group captured bytes. For example, for a match `m` of `(?<word>hello)` on `"hello"`, `m.apply[Array[U8] iso](0)?` and `m.find[Array[U8] iso]("word")?` returned an empty array. Both methods now return the captured bytes.
+
