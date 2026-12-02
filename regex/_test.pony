@@ -8,6 +8,8 @@ use @pcre2_general_context_create_8[Pointer[U8]](
 use @pcre2_general_context_free_8[None](gcontext: Pointer[U8] tag)
 use @malloc[Pointer[U8]](size: USize)
 use @free[None](ptr: Pointer[U8])
+use @pony_ctx[Pointer[None]]()
+use @pony_triggergc[None](ctx: Pointer[None])
 
 class \nodoc\ _AllocCounter
   var allocs: USize = 0
@@ -2911,7 +2913,6 @@ actor \nodoc\ _MatchGcHolder
   var _m_apply: (Match | None) = None
   var _m_iter: (Match | None) = None
   var _kept_frees_before_gc: USize = 0
-  var _churn_sink: USize = 0
 
   new create(h: TestHelper) =>
     _h = h
@@ -2919,14 +2920,6 @@ actor \nodoc\ _MatchGcHolder
 
   fun _tag(): String =>
     " jit=" + _jit.string()
-
-  fun ref _allocate_garbage() =>
-    var i: USize = 0
-    while i < 256 do
-      let buf = Array[U8].init(i.u8(), 1024)
-      _churn_sink = _churn_sink + buf.size()
-      i = i + 1
-    end
 
   fun ref _cleanup_contexts() =>
     if _canary_stats.frees == _canary_stats.allocs then
@@ -3031,69 +3024,71 @@ actor \nodoc\ _MatchGcHolder
         return
       end
 
-      _churn_for_canary(0)
+      @pony_triggergc(@pony_ctx())
+      _verify_kept()
     else
       _fail("setup failed" + _tag())
     end
 
-  be _churn_for_canary(attempt: USize) =>
+  be _verify_kept() =>
     try
-      if _canary_stats.frees == _canary_stats.allocs then
-        _verify_kept()?
+      let canary_ok =
+        _h.assert_eq[USize](
+          _canary_stats.allocs,
+          _canary_stats.frees,
+          "canary Regex finalized" + _tag())
+      if not canary_ok then
+        _dispose_matches()
+        _cleanup_contexts()
+        _h.complete(false)
         return
       end
-      if attempt >= 64 then
-        _fail("canary Regex was not finalized" + _tag())
+
+      let kept_ok =
+        _h.assert_eq[USize](
+          _kept_frees_before_gc,
+          _kept_stats.frees,
+          "kept Regex freed while Match alive" + _tag())
+      if not kept_ok then
+        _dispose_matches()
+        _cleanup_contexts()
+        _h.complete(false)
         return
       end
-      _allocate_garbage()
-      _churn_for_canary(attempt + 1)
+
+      match (_m_apply, _m_iter)
+      | (let ma: Match, let mi: Match) =>
+        for (label, m) in [("apply", ma); ("iter", mi)].values() do
+          let msg = label + _tag()
+          _h.assert_eq[USize](3, m.end_pos(), msg + " end_pos")
+          _h.assert_eq[String]("aaa", m(0)?, msg + " m(0)")
+          _h.assert_eq[String]("aaa", m(1)?, msg + " m(1)")
+          _h.assert_eq[String]("aaa", m.find("n")?, msg + " find")
+          _h.assert_array_eq[String](["aaa"; ""], m.groups(), msg + " groups")
+        end
+      else
+        error
+      end
+
+      _dispose_matches()
+      @pony_triggergc(@pony_ctx())
+      _verify_released()
     else
       _fail("verify kept failed" + _tag())
     end
 
-  fun ref _verify_kept() ? =>
-    let ok =
+  be _verify_released() =>
+    let released_ok =
       _h.assert_eq[USize](
-        _kept_frees_before_gc,
+        _kept_stats.allocs,
         _kept_stats.frees,
-        "kept Regex freed while Match alive" + _tag())
-    if not ok then
-      _dispose_matches()
-      _cleanup_contexts()
+        "kept Regex finalized after Match dropped" + _tag())
+    _cleanup_contexts()
+    if not released_ok then
       _h.complete(false)
       return
     end
-
-    match (_m_apply, _m_iter)
-    | (let ma: Match, let mi: Match) =>
-      for (label, m) in [("apply", ma); ("iter", mi)].values() do
-        let msg = label + _tag()
-        _h.assert_eq[USize](3, m.end_pos(), msg + " end_pos")
-        _h.assert_eq[String]("aaa", m(0)?, msg + " m(0)")
-        _h.assert_eq[String]("aaa", m(1)?, msg + " m(1)")
-        _h.assert_eq[String]("aaa", m.find("n")?, msg + " find")
-        _h.assert_array_eq[String](["aaa"; ""], m.groups(), msg + " groups")
-      end
-    else
-      error
-    end
-
-    _dispose_matches()
-    _churn_for_release(0)
-
-  be _churn_for_release(attempt: USize) =>
-    if _kept_stats.frees == _kept_stats.allocs then
-      _cleanup_contexts()
-      _next_mode()
-      return
-    end
-    if attempt >= 64 then
-      _fail("kept Regex not finalized after Match dropped" + _tag())
-      return
-    end
-    _allocate_garbage()
-    _churn_for_release(attempt + 1)
+    _next_mode()
 
 class \nodoc\ iso _TestMatchKeepsRegexAlive is UnitTest
   """
