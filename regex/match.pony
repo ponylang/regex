@@ -134,8 +134,7 @@ class Match
       @pcre2_substring_copy_bynumber_8(
         _match, i, out.cpointer(), addressof len)
     if rc != 0 then error end
-    out.truncate(len)
-    out
+    _set_capture_size[A](consume out, len)?
 
   fun find[A: (ByteSeq iso & ResizableSeq[U8] iso) = String iso]
     (name: String box): A^ ?
@@ -165,8 +164,30 @@ class Match
       @pcre2_substring_copy_byname_8(
         _match, c_name, out.cpointer(), addressof len)
     if rc2 != 0 then error end
-    out.truncate(len)
-    out
+    _set_capture_size[A](consume out, len)?
+
+  fun tag _set_capture_size[A: (ByteSeq iso & ResizableSeq[U8] iso)](
+    out: A, len: USize): A^ ?
+  =>
+    """
+    Set the length of a newly populated capture buffer to `len` and return it.
+    Requires `len <= out.space()` to preserve the populated bytes.
+    """
+    // String.truncate grows and null-terminates; Array.truncate only shrinks.
+    iftype A <: String iso then
+      recover
+        let s: String ref = consume out
+        s .> truncate(len)
+      end
+    elseif A <: Array[U8] iso then
+      recover
+        let a: Array[U8] ref = consume out
+        a .> undefined(len)
+      end
+    else
+      // Unreachable: ponyc rejects _Unreachable() in this iftype else branch.
+      error
+    end
 
   fun groups(): Array[String] iso^ =>
     """
