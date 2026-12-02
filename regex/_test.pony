@@ -5171,6 +5171,8 @@ class \nodoc\ iso _TestMatchFindNul is UnitTest
         _assert_find_error(h, m, with_nul_slice, "nul slice" + tag')
         _assert_find_error(h, m, "foo\0", "trailing nul" + tag')
         _assert_find_error(h, m, "foo\0bar", "embedded nul" + tag')
+      else
+        error
       then
         m.dispose()
       end
@@ -5184,6 +5186,8 @@ class \nodoc\ iso _TestMatchFindNul is UnitTest
           _assert_find_error(h, dm, "x\0", "dup trailing nul " + subj + tag')
           _assert_find_error(
             h, dm, "x\0extra", "dup embedded nul " + subj + tag')
+        else
+          error
         then
           dm.dispose()
         end
@@ -5225,6 +5229,8 @@ class \nodoc\ iso _TestMatchArrayU8 is UnitTest
         h.assert_array_eq[U8]("hello".array(), af, "find(word)" + tag')
         h.assert_eq[String]("hello", m_word(0)?, "str apply(0)" + tag')
         h.assert_eq[String]("hello", m_word.find("word")?, "str find" + tag')
+      else
+        error
       then
         m_word.dispose()
       end
@@ -5236,6 +5242,8 @@ class \nodoc\ iso _TestMatchArrayU8 is UnitTest
         let af: Array[U8] val = m_subj.find[Array[U8] iso]("word")?
         h.assert_array_eq[U8]("hello".array(), a1, "arr subj apply" + tag')
         h.assert_array_eq[U8]("hello".array(), af, "arr subj find" + tag')
+      else
+        error
       then
         m_subj.dispose()
       end
@@ -5252,6 +5260,8 @@ class \nodoc\ iso _TestMatchArrayU8 is UnitTest
         h.assert_eq[USize](0, af.size(), "empty find" + tag')
         h.assert_eq[String]("", m_empty(1)?, "empty str apply" + tag')
         h.assert_eq[String]("", m_empty.find("empty")?, "empty str find" + tag')
+      else
+        error
       then
         m_empty.dispose()
       end
@@ -5277,6 +5287,8 @@ class \nodoc\ iso _TestMatchArrayU8 is UnitTest
         let f_u8: Array[U8] val = m_bin.find[Array[U8] iso]("utf8")?
         h.assert_array_eq[U8]("\u00E9\u2603".array(), a_u8, "utf8 apply" + tag')
         h.assert_array_eq[U8]("\u00E9\u2603".array(), f_u8, "utf8 find" + tag')
+      else
+        error
       then
         m_bin.dispose()
       end
@@ -5313,6 +5325,8 @@ class \nodoc\ iso _TestMatchArrayU8 is UnitTest
             let exp: String = payload + "!?"
             h.assert_array_eq[U8](exp.array(), grown, "grown 31->33" + tag')
           end
+        else
+          error
         then
           m_long.dispose()
         end
@@ -5321,12 +5335,9 @@ class \nodoc\ iso _TestMatchArrayU8 is UnitTest
       let r_opt = Regex("(?<opt>z)?hello", jit)?
       _CheckJit(h, r_opt, jit)
       let m_opt = _ExpectMatch(h, r_opt("hello"), "opt" + tag')?
-      try
-        _assert_apply_arr_err(h, m_opt, 1, "opt apply" + tag')
-        _assert_find_arr_err(h, m_opt, "opt", "opt find" + tag')
-      then
-        m_opt.dispose()
-      end
+      _assert_apply_arr_err(h, m_opt, 1, "opt apply" + tag')
+      _assert_find_arr_err(h, m_opt, "opt", "opt find" + tag')
+      m_opt.dispose()
     end
 
 class \nodoc\ iso _TestOvectorBounds is UnitTest
