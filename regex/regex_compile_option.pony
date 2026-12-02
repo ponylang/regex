@@ -43,8 +43,8 @@ primitive RegexAnchored
   """
   Each search works as if the whole pattern were wrapped in `\G(?:...)`, and
   `\G` matches at the offset where the search starts. This is not always the
-  start of the subject: see `Regex.apply`, `Regex.matches`, `Regex.split`,
-  `Regex.replace` and `MatchIterator.create` for where their searches start.
+  start of the subject: see `Regex.has_match`, `Regex.apply`, `Regex.matches`,
+  `Regex.split` and `Regex.replace` for where their searches start.
 
   To require that the whole subject matches, use `RegexAnchored` together with
   `RegexEndAnchored`. `^...$` is not enough: `$` also matches before a newline

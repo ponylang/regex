@@ -10,9 +10,13 @@ actor Main
       let number =
         Regex("\\d+" where options = [RegexAnchored; RegexEndAnchored])?
       for input in ["42"; "42\n"; "x42"].values() do
-        env.out.print(
-          input.clone() .> replace("\n", "\\n") + " is a number: " +
-          (number == input).string())
+        let label = input.clone() .> replace("\n", "\\n")
+        match \exhaustive\ number.has_match(input)
+        | let matched: Bool =>
+          env.out.print(consume label + " is a number: " + matched.string())
+        | let _: RegexMatchError =>
+          env.out.print(consume label + ": match error")
+        end
       end
     end
 
@@ -21,8 +25,15 @@ actor Main
     try
       let text = "# Intro\nSome text.\n# Usage\nMore text."
       let heading = Regex("^# (.*)$" where options = [RegexMultiline])?
-      for m in heading.matches(text) do
-        env.out.print("heading: " + m(1)?)
+      for item in heading.matches(text) do
+        match \exhaustive\ item
+        | let m: Match =>
+          try env.out.print("heading: " + m(1)?) end
+          m.dispose()
+        | let _: RegexMatchError =>
+          env.out.print("heading search failed")
+          break
+        end
       end
     end
 
@@ -40,7 +51,12 @@ actor Main
           o
         end
       let search = Regex("pony" where options = options)?
-      env.out.print("found Pony: " + (search == "I like Pony").string())
+      match \exhaustive\ search.has_match("I like Pony")
+      | let found: Bool =>
+        env.out.print("found Pony: " + found.string())
+      | let _: RegexMatchError =>
+        env.out.print("search failed")
+      end
     end
 
     // Break the subject into tokens. With RegexAnchored, each match must start
@@ -51,10 +67,21 @@ actor Main
       let subject = "x = 42 + y"
       let token = Regex("\\s*(\\w+|[=+])\\s*" where options = [RegexAnchored])?
       var consumed: USize = 0
-      for m in token.matches(subject) do
-        env.out.print("token: " + m(1)?)
-        consumed = m.end_pos_exclusive()
+      var failed = false
+      for item in token.matches(subject) do
+        match \exhaustive\ item
+        | let m: Match =>
+          try env.out.print("token: " + m(1)?) end
+          consumed = m.end_pos_exclusive()
+          m.dispose()
+        | let _: RegexMatchError =>
+          env.out.print("tokenization failed")
+          failed = true
+          break
+        end
       end
-      env.out.print(
-        "whole subject consumed: " + (consumed == subject.size()).string())
+      if not failed then
+        env.out.print(
+          "whole subject consumed: " + (consumed == subject.size()).string())
+      end
     end

@@ -9,15 +9,25 @@ For a pattern that uses `\K`, `Match.start_pos()` returned the offset where PCRE
 `Match.end_pos_exclusive()` returns the byte offset in the subject where a match ends. The match is the bytes from `start_pos()` up to, but not including, `end_pos_exclusive()`. Use it instead of `end_pos()` when a match can be empty: `end_pos()` returns `start_pos() - 1` for an empty match, which wraps to `USize.max_value()` at offset 0.
 
 ```pony
-let m = Regex("b+")?("abbc")?
-m.start_pos()         // 1
-m.end_pos_exclusive() // 3
-m.end_pos()           // 2
+match \exhaustive\ Regex("b+")?("abbc")
+| let m: Match =>
+  m.start_pos()         // 1
+  m.end_pos_exclusive() // 3
+  m.end_pos()           // 2
+  m.dispose()
+| RegexNoMatch => None
+| let _: RegexMatchError => None
+end
 
-let e = Regex("x?")?("ab")?  // an empty match at offset 0
-e.start_pos()         // 0
-e.end_pos_exclusive() // 0
-e.end_pos()           // USize.max_value()
+match \exhaustive\ Regex("x?")?("ab")  // an empty match at offset 0
+| let e: Match =>
+  e.start_pos()         // 0
+  e.end_pos_exclusive() // 0
+  e.end_pos()           // USize.max_value()
+  e.dispose()
+| RegexNoMatch => None
+| let _: RegexMatchError => None
+end
 ```
 
 ## Add compile options to `Regex.create`
@@ -30,8 +40,8 @@ let r = Regex(pattern where options = [RegexCaseless])?
 
 // Require that the whole subject matches
 let number = Regex("\\d+" where options = [RegexAnchored; RegexEndAnchored])?
-number == "42"   // true
-number == "42\n" // false
+number.has_match("42")   // true
+number.has_match("42\n") // false
 ```
 
 There are five options. `RegexCaseless`, `RegexMultiline` and `RegexDotAll` set the same modes as the inline settings `(?i)`, `(?m)` and `(?s)`, but they also work for a pattern that starts with a setting such as `(*UCP)`, where an added `(?i)` does not compile. `RegexAnchored` works like `\G(?:...)` around the whole pattern, and `RegexEndAnchored` makes a match end at the end of the subject. Together they require that the whole subject matches, which `^...$` does not, because `$` also matches before a newline at the end.
@@ -42,7 +52,7 @@ The library now requires PCRE2 10.35 or later.
 
 ## Fix `Regex.index` failing to link
 
-Any program that called `Regex.index` failed to link with an undefined symbol error. Programs that call `Regex.index` now link. `Regex.index` returns the capture index for the given name, and raises an error when no capture has that name, when more than one capture index has that name, or after `Regex.dispose()`.
+Any program that called `Regex.index` failed to link with an undefined symbol error. Programs that call `Regex.index` now link. `Regex.index` returns the capture index for the given name, or a `RegexIndexError` when no capture has that name, when more than one capture index has that name, or after `Regex.dispose()`.
 
 ## Fix `Regex.split` holding match data until garbage collection
 
@@ -82,7 +92,7 @@ When `jit` is `true`, matching now rejects invalid UTF-8 subjects and out-of-ran
 
 `Regex` matching and replacement no longer fail on backtracking patterns when `jit` is `true` and backtracking exceeds the JIT stack limit.
 
-Previously, `eq`, `ne`, `apply`, `matches`, `split`, and `replace` treated subjects with around 1,000 repetitions as non-matching for patterns such as `(a|b)*c` and `^(\w+\s?)*$` when `jit` was `true`, even though the same calls matched when `jit` was `false`. These methods now return the same result whether `jit` is `true` or `false`.
+Previously, `eq`, `ne`, `apply`, `matches`, `split`, and `replace` treated subjects with around 1,000 repetitions as non-matching for patterns such as `(a|b)*c` and `^(\w+\s?)*$` when `jit` was `true`, even though the same calls matched when `jit` was `false`. `has_match`, `apply`, `matches`, `split`, and `replace` now return the same result whether `jit` is `true` or `false`.
 
 ## Enable PCRE2 JIT support in Windows builds
 
