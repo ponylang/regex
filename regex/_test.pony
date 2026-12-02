@@ -1796,79 +1796,94 @@ class \nodoc\ iso _TestSplitAllocations is UnitTest
 
     let stats: _AllocCounter ref = _AllocCounter
     let gctx = @pcre2_general_context_create_8(alloc_fn, free_fn, stats)
-    h.assert_false(gctx.is_null(), "general context created")
+    if not h.assert_false(gctx.is_null(), "general context created") then
+      error
+    end
     let cctx = @pcre2_compile_context_create_8(gctx)
-    h.assert_false(cctx.is_null(), "compile context created")
-
-    for jit in [true; false].values() do
-      let tag': String = " jit=" + jit.string()
-      let r = Regex._create_with_ccontext(",", jit, cctx)?
-      _CheckJit(h, r, jit)
-
-      stats.reset()
-      h.assert_array_eq[String](
-        Array[String],
-        _ExpectSplit(h, r.split(""), "empty" + tag')?,
-        "empty" + tag')
-      h.assert_eq[USize](0, stats.allocs, "empty allocs" + tag')
-      h.assert_eq[USize](0, stats.frees, "empty frees" + tag')
-
-      stats.reset()
-      h.assert_array_eq[String](
-        Array[String],
-        _ExpectSplit(h, r.split("a,b", 3), "at end" + tag')?,
-        "at end" + tag')
-      h.assert_eq[USize](0, stats.allocs, "at end allocs" + tag')
-      h.assert_eq[USize](0, stats.frees, "at end frees" + tag')
-
-      stats.reset()
-      h.assert_true(r.split("a,b", 4) is RegexInvalidOffset, "size+1" + tag')
-      h.assert_eq[USize](0, stats.allocs, "size+1 allocs" + tag')
-      h.assert_eq[USize](0, stats.frees, "size+1 frees" + tag')
-
-      stats.reset()
-      h.assert_true(r.split("a,b", 5) is RegexInvalidOffset, "past end" + tag')
-      h.assert_eq[USize](0, stats.allocs, "past end allocs" + tag')
-      h.assert_eq[USize](0, stats.frees, "past end frees" + tag')
-
-      // One match vs 50 matches perform the same O(1) allocation count and
-      // free every allocation before split returns.
-      stats.reset()
-      h.assert_array_eq[String](
-        ["a"; "b"],
-        _ExpectSplit(h, r.split("a,b"), "one" + tag')?,
-        "one" + tag')
-      let one_allocs = stats.allocs
-      h.assert_true(one_allocs > 0, "one allocs > 0" + tag')
-      h.assert_eq[USize](one_allocs, stats.frees, "one freed" + tag')
-
-      let fifty_tail: String = ("a," * 50) + "z"
-      stats.reset()
-      let parts_tail: Array[String] val =
-        _ExpectSplit(h, r.split(fifty_tail), "fifty tail" + tag')?
-      h.assert_eq[USize](51, parts_tail.size(), "fifty tail count" + tag')
-      h.assert_eq[USize](one_allocs, stats.allocs, "fifty tail O(1)" + tag')
-      h.assert_eq[USize](stats.allocs, stats.frees, "fifty tail freed" + tag')
-
-      let fifty_end: String = "a," * 50
-      stats.reset()
-      let parts_end: Array[String] val =
-        _ExpectSplit(h, r.split(fifty_end), "fifty end" + tag')?
-      h.assert_eq[USize](50, parts_end.size(), "fifty end count" + tag')
-      h.assert_eq[USize](one_allocs, stats.allocs, "fifty end O(1)" + tag')
-      h.assert_eq[USize](stats.allocs, stats.frees, "fifty end freed" + tag')
-
-      stats.reset()
-      stats.fail = true
-      h.assert_true(r.split("a,b") is RegexEngineError, "split oom" + tag')
-      h.assert_true(r("a,b") is RegexEngineError, "apply oom" + tag')
-      stats.fail = false
-
-      r.dispose()
+    if not h.assert_false(cctx.is_null(), "compile context created") then
+      @pcre2_general_context_free_8(gctx)
+      error
     end
 
-    @pcre2_compile_context_free_8(cctx)
-    @pcre2_general_context_free_8(gctx)
+    try
+      for jit in [true; false].values() do
+        let tag': String = " jit=" + jit.string()
+        let r = Regex._create_with_ccontext(",", jit, cctx)?
+        try
+          _CheckJit(h, r, jit)
+
+          stats.reset()
+          h.assert_array_eq[String](
+            Array[String],
+            _ExpectSplit(h, r.split(""), "empty" + tag')?,
+            "empty" + tag')
+          h.assert_eq[USize](0, stats.allocs, "empty allocs" + tag')
+          h.assert_eq[USize](0, stats.frees, "empty frees" + tag')
+
+          stats.reset()
+          h.assert_array_eq[String](
+            Array[String],
+            _ExpectSplit(h, r.split("a,b", 3), "at end" + tag')?,
+            "at end" + tag')
+          h.assert_eq[USize](0, stats.allocs, "at end allocs" + tag')
+          h.assert_eq[USize](0, stats.frees, "at end frees" + tag')
+
+          stats.reset()
+          h.assert_true(
+            r.split("a,b", 4) is RegexInvalidOffset, "size+1" + tag')
+          h.assert_eq[USize](0, stats.allocs, "size+1 allocs" + tag')
+          h.assert_eq[USize](0, stats.frees, "size+1 frees" + tag')
+
+          stats.reset()
+          h.assert_true(
+            r.split("a,b", 5) is RegexInvalidOffset, "past end" + tag')
+          h.assert_eq[USize](0, stats.allocs, "past end allocs" + tag')
+          h.assert_eq[USize](0, stats.frees, "past end frees" + tag')
+
+          stats.reset()
+          h.assert_array_eq[String](
+            ["a"; "b"],
+            _ExpectSplit(h, r.split("a,b"), "one" + tag')?,
+            "one" + tag')
+          let one_allocs = stats.allocs
+          h.assert_true(one_allocs > 0, "one allocs > 0" + tag')
+          h.assert_eq[USize](one_allocs, stats.frees, "one freed" + tag')
+
+          let fifty_tail: String = ("a," * 50) + "z"
+          stats.reset()
+          let parts_tail: Array[String] val =
+            _ExpectSplit(h, r.split(fifty_tail), "fifty tail" + tag')?
+          h.assert_eq[USize](51, parts_tail.size(), "fifty tail count" + tag')
+          h.assert_eq[USize](one_allocs, stats.allocs, "fifty tail O(1)" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "fifty tail freed" + tag')
+
+          let fifty_end: String = "a," * 50
+          stats.reset()
+          let parts_end: Array[String] val =
+            _ExpectSplit(h, r.split(fifty_end), "fifty end" + tag')?
+          h.assert_eq[USize](50, parts_end.size(), "fifty end count" + tag')
+          h.assert_eq[USize](one_allocs, stats.allocs, "fifty end O(1)" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "fifty end freed" + tag')
+
+          stats.reset()
+          stats.fail = true
+          h.assert_true(r.split("a,b") is RegexEngineError, "split oom" + tag')
+          h.assert_true(r("a,b") is RegexEngineError, "apply oom" + tag')
+          stats.fail = false
+        else
+          error
+        then
+          r.dispose()
+        end
+      end
+    else
+      error
+    then
+      @pcre2_compile_context_free_8(cctx)
+      @pcre2_general_context_free_8(gctx)
+    end
 
 class \nodoc\ iso _TestNeverBackslashC is UnitTest
   """
