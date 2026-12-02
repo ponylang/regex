@@ -35,19 +35,34 @@ class Match
   call `dispose()` on each `Match` after you read it. `dispose()` frees the
   match data during the loop. Without calling `dispose()`, the match data
   stays allocated until garbage collection runs after the current behavior
-  ends. Do not use a `Match` after you call `dispose()`.
+  ends.
+
+  After `dispose()` is called on this `Match` or its `Regex`, `size()`,
+  `start_pos()`, `end_pos()`, and `end_pos_exclusive()` keep their values,
+  `apply` and `find` raise an error, and `groups()` returns an empty array.
   """
+  let _regex: Regex box
   var _match: Pointer[_Match]
   let _subject: ByteSeq
   let _size: U32
+  let _start_pos: USize
+  let _end_pos: USize
+  let _end_pos_exclusive: USize
 
-  new _create(subject: ByteSeq, m: Pointer[_Match]) =>
+  new _create(regex: Regex box, subject: ByteSeq, m: Pointer[_Match]) =>
     """
-    Store a match, a subject, and a size.
+    Create a match for `regex` and `subject` from PCRE2 match data `m`.
     """
+    _regex = regex
     _match = m
     _subject = subject
     _size = @pcre2_get_ovector_count_8(m)
+    (let start, let finish) = _Ovector.bounds(m)
+    _start_pos = start
+    _end_pos_exclusive = finish
+    var len = USize(0)
+    @pcre2_substring_length_bynumber_8(m, U32(0), addressof len)
+    _end_pos = start + (len - 1)
 
   fun size(): U32 =>
     """
@@ -60,7 +75,7 @@ class Match
     Returns the byte offset in the subject of the first byte of the match, the
     text that `apply(0)` returns.
     """
-    _bounds()._1
+    _start_pos
 
   fun end_pos(): USize =>
     """
@@ -69,9 +84,7 @@ class Match
     `USize.max_value()` when the match is at offset 0. For a match that can be
     empty, `end_pos_exclusive()` gives the end without wrapping.
     """
-    var len = USize(0)
-    @pcre2_substring_length_bynumber_8(_match, U32(0), addressof len)
-    start_pos() + (len - 1)
+    _end_pos
 
   fun end_pos_exclusive(): USize =>
     """
@@ -83,21 +96,30 @@ class Match
     be less than `start_pos()`. Use `apply(0)?.size()` for the length of the
     match, not the difference of the two offsets.
     """
-    _bounds()._2
+    _end_pos_exclusive
 
   fun _bounds(): (USize, USize) =>
     """
     Returns the match's start offset and exclusive end offset.
     """
-    _Ovector.bounds(_match)
+    (_start_pos, _end_pos_exclusive)
+
+  fun _unavailable(): Bool =>
+    """
+    Returns true when this match can no longer query PCRE2 because either this
+    `Match` or its `Regex` has been disposed.
+    """
+    _match.is_null() or _regex._disposed()
 
   fun apply[A: (ByteSeq iso & ResizableSeq[U8] iso) = String iso](
     i: U32): A^ ?
   =>
     """
-    Returns a capture by number. Raises an error if the index is out of bounds.
+    Returns a capture by number. Raises an error if the index is out of bounds,
+    the group did not participate in the match, or this `Match` or its `Regex`
+    has been disposed.
     """
-    if i >= _size then
+    if _unavailable() or (i >= _size) then
       error
     end
 
@@ -120,8 +142,13 @@ class Match
   =>
     """
     Returns a capture by name. Raises an error if the named capture does not
-    exist.
+    exist or did not participate in the match, or if this `Match` or its
+    `Regex` has been disposed.
     """
+    if _unavailable() then
+      error
+    end
+
     var len = USize(0)
     let rc =
       @pcre2_substring_length_byname_8(
@@ -135,34 +162,40 @@ class Match
     let out = recover A(len) end
     len = out.space()
 
-    @pcre2_substring_copy_byname_8(
-      _match, name.cstring(), out.cpointer(), addressof len)
+    let rc2 =
+      @pcre2_substring_copy_byname_8(
+        _match, name.cstring(), out.cpointer(), addressof len)
+    if rc2 != 0 then error end
     out.truncate(len)
     out
 
   fun groups(): Array[String] iso^ =>
     """
     Returns all of the captured subgroups. Groups that failed to capture
-    anything will contain the empty string.
+    anything contain the empty string. Returns an empty array if this `Match`
+    or its `Regex` has been disposed.
     """
     let res = recover Array[String] end
-    var i: U32 = 1
-    while i < _size do
-      try
-        let g: String = apply(i)?
-        res.push(g)
-      else
-        res.push("")
+    if not _unavailable() then
+      var i: U32 = 1
+      while i < _size do
+        try
+          let g: String = apply(i)?
+          res.push(g)
+        else
+          res.push("")
+        end
+        i = i + 1
       end
-      i = i + 1
     end
     res
 
   fun ref dispose() =>
     """
     Free the underlying PCRE2 match data immediately. Calling `dispose()` more
-    than once is safe. Do not call other methods on this `Match` after you call
-    `dispose()`.
+    than once is safe. After `dispose()`, `size()`, `start_pos()`, `end_pos()`,
+    and `end_pos_exclusive()` keep their values, `apply` and `find` raise an
+    error, and `groups()` returns an empty array.
     """
     if not _match.is_null() then
       @pcre2_match_data_free_8(_match)

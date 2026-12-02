@@ -67,7 +67,8 @@ class MatchIterator is Iterator[Match]
     _attempt_offset = offset
     _next =
       try
-        Match._create(_subject, _regex._match(_subject, offset, options)?)
+        let m = _regex._match(_subject, offset, options)?
+        Match._create(_regex, _subject, m)
       else
         None
       end

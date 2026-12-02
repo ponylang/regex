@@ -8,6 +8,8 @@ use @pcre2_general_context_create_8[Pointer[U8]](
 use @pcre2_general_context_free_8[None](gcontext: Pointer[U8] tag)
 use @malloc[Pointer[U8]](size: USize)
 use @free[None](ptr: Pointer[U8])
+use @pony_ctx[Pointer[None]]()
+use @pony_triggergc[None](ctx: Pointer[None])
 
 class \nodoc\ _AllocCounter
   var allocs: USize = 0
@@ -69,6 +71,8 @@ actor \nodoc\ Main is TestList
     test(_TestRegexEscape)
     test.property(_TestRegexEscapeRoundTripProp)
     test.property(_TestRegexEscapeUtf8ValidityProp)
+    test(_TestMatchDispose)
+    test(_TestMatchKeepsRegexAlive)
     ifdef windows and x86 then
       test(_TestWindowsJit)
     end
@@ -2806,3 +2810,294 @@ class \nodoc\ iso _TestRegexEscapeUtf8ValidityProp
       h.assert_error(
         {() ? => Regex(joined)? }, "Regex compiled invalid ea + eb")
     end
+
+class \nodoc\ iso _TestMatchDispose is UnitTest
+  """
+  After `Match.dispose()` or `Regex.dispose()`, a `Match` from `Regex.apply` or
+  `MatchIterator.next()` keeps its size and position values, raises an error
+  from `apply` and `find`, and returns an empty array from `groups()`.
+  """
+  fun name(): String => "regex/Match/dispose"
+
+  fun _check_live(h: TestHelper, m: Match box, ctx: String) ? =>
+    h.assert_eq[U32](3, m.size(), ctx + " live size")
+    h.assert_eq[USize](1, m.start_pos(), ctx + " live start")
+    h.assert_eq[USize](3, m.end_pos(), ctx + " live end")
+    h.assert_eq[USize](4, m.end_pos_exclusive(), ctx + " live end_excl")
+    h.assert_eq[String]("aaa", m(0)?, ctx + " live m(0)")
+    h.assert_eq[String]("aaa", m(1)?, ctx + " live m(1)")
+    h.assert_eq[String]("aaa", m.find("n")?, ctx + " live find")
+    h.assert_array_eq[String](["aaa"; ""], m.groups(), ctx + " live groups")
+
+  fun _check_unavailable(h: TestHelper, m: Match box, ctx: String) =>
+    h.assert_eq[U32](3, m.size(), ctx + " size")
+    h.assert_eq[USize](1, m.start_pos(), ctx + " start")
+    h.assert_eq[USize](3, m.end_pos(), ctx + " end")
+    h.assert_eq[USize](4, m.end_pos_exclusive(), ctx + " end_excl")
+    h.assert_error({() ? => m(0)? }, ctx + " m(0)")
+    h.assert_error({() ? => m(1)? }, ctx + " m(1)")
+    h.assert_error({() ? => m.find("n")? }, ctx + " find")
+    h.assert_array_eq[String](Array[String], m.groups(), ctx + " groups")
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let r1 = Regex("(?<n>a+)(b)?", jit)?
+      _CheckJit(h, r1, jit)
+      let ma1 = r1("xaaa")?
+      _check_live(h, ma1, "apply match-dispose" + tag')?
+      ma1.dispose()
+      h.assert_true(ma1._disposed(), "apply match disposed" + tag')
+      _check_unavailable(h, ma1, "apply match-dispose" + tag')
+
+      let mi1 = r1.matches("xaaa").next()?
+      _check_live(h, mi1, "iter match-dispose" + tag')?
+      mi1.dispose()
+      h.assert_true(mi1._disposed(), "iter match disposed" + tag')
+      _check_unavailable(h, mi1, "iter match-dispose" + tag')
+      r1.dispose()
+
+      let r2 = Regex("(?<n>a+)(b)?", jit)?
+      _CheckJit(h, r2, jit)
+      let ma2 = r2("xaaa")?
+      let mi2 = r2.matches("xaaa").next()?
+      _check_live(h, ma2, "apply regex-dispose" + tag')?
+      _check_live(h, mi2, "iter regex-dispose" + tag')?
+      r2.dispose()
+
+      h.assert_false(ma2._disposed(), "apply not match-disposed" + tag')
+      _check_unavailable(h, ma2, "apply regex-dispose" + tag')
+      ma2.dispose()
+      h.assert_true(ma2._disposed(), "apply disposed after regex" + tag')
+
+      h.assert_false(mi2._disposed(), "iter not match-disposed" + tag')
+      _check_unavailable(h, mi2, "iter regex-dispose" + tag')
+      mi2.dispose()
+      h.assert_true(mi2._disposed(), "iter disposed after regex" + tag')
+
+      let r3 = Regex("", jit)?
+      _CheckJit(h, r3, jit)
+      let me1 = r3("a")?
+      h.assert_eq[USize](0, me1.start_pos(), "empty live start" + tag')
+      h.assert_eq[USize](
+        USize.max_value(), me1.end_pos(), "empty live end" + tag')
+      h.assert_eq[USize](0, me1.end_pos_exclusive(), "empty live excl" + tag')
+      me1.dispose()
+      h.assert_eq[USize](0, me1.start_pos(), "empty match-disp start" + tag')
+      h.assert_eq[USize](
+        USize.max_value(), me1.end_pos(), "empty match-disp end" + tag')
+      h.assert_eq[USize](
+        0, me1.end_pos_exclusive(), "empty match-disp excl" + tag')
+
+      let me2 = r3("a")?
+      r3.dispose()
+      h.assert_eq[USize](0, me2.start_pos(), "empty regex-disp start" + tag')
+      h.assert_eq[USize](
+        USize.max_value(), me2.end_pos(), "empty regex-disp end" + tag')
+      h.assert_eq[USize](
+        0, me2.end_pos_exclusive(), "empty regex-disp excl" + tag')
+      me2.dispose()
+    end
+
+actor \nodoc\ _MatchGcHolder
+  let _h: TestHelper
+  let _jit_modes: Array[Bool] = [true; false]
+  var _jit: Bool = true
+  var _canary_stats: _AllocCounter = _AllocCounter
+  var _kept_stats: _AllocCounter = _AllocCounter
+  var _canary_gctx: Pointer[U8] = Pointer[U8]
+  var _canary_cctx: Pointer[_CompileContext] = Pointer[_CompileContext]
+  var _kept_gctx: Pointer[U8] = Pointer[U8]
+  var _kept_cctx: Pointer[_CompileContext] = Pointer[_CompileContext]
+  var _m_apply: (Match | None) = None
+  var _m_iter: (Match | None) = None
+  var _kept_frees_before_gc: USize = 0
+
+  new create(h: TestHelper) =>
+    _h = h
+    _next_mode()
+
+  fun _tag(): String =>
+    " jit=" + _jit.string()
+
+  fun ref _cleanup_contexts() =>
+    if _canary_stats.frees == _canary_stats.allocs then
+      if not _canary_cctx.is_null() then
+        @pcre2_compile_context_free_8(_canary_cctx)
+        _canary_cctx = Pointer[_CompileContext]
+      end
+      if not _canary_gctx.is_null() then
+        @pcre2_general_context_free_8(_canary_gctx)
+        _canary_gctx = Pointer[U8]
+      end
+    end
+    if _kept_stats.frees == _kept_stats.allocs then
+      if not _kept_cctx.is_null() then
+        @pcre2_compile_context_free_8(_kept_cctx)
+        _kept_cctx = Pointer[_CompileContext]
+      end
+      if not _kept_gctx.is_null() then
+        @pcre2_general_context_free_8(_kept_gctx)
+        _kept_gctx = Pointer[U8]
+      end
+    end
+
+  fun ref _dispose_matches() =>
+    match (_m_apply = None)
+    | let m: Match => m.dispose()
+    end
+    match (_m_iter = None)
+    | let m: Match => m.dispose()
+    end
+
+  fun ref _fail(msg: String) =>
+    _h.fail(msg)
+    _dispose_matches()
+    _cleanup_contexts()
+    _h.complete(false)
+
+  be _next_mode() =>
+    if _jit_modes.size() == 0 then
+      _h.complete(true)
+      return
+    end
+    try
+      _jit = _jit_modes.shift()?
+      let alloc_fn =
+        @{(size: USize, data: _AllocCounter ref): Pointer[U8] =>
+          data.allocs = data.allocs + 1
+          @malloc(size)
+        }
+      let free_fn =
+        @{(ptr: Pointer[U8], data: _AllocCounter ref) =>
+          if not ptr.is_null() then
+            data.frees = data.frees + 1
+            @free(ptr)
+          end
+        }
+
+      _canary_stats = _AllocCounter
+      _kept_stats = _AllocCounter
+      _canary_gctx =
+        @pcre2_general_context_create_8(alloc_fn, free_fn, _canary_stats)
+      _canary_cctx = @pcre2_compile_context_create_8(_canary_gctx)
+      _kept_gctx =
+        @pcre2_general_context_create_8(alloc_fn, free_fn, _kept_stats)
+      _kept_cctx = @pcre2_compile_context_create_8(_kept_gctx)
+
+      if _canary_gctx.is_null() or _canary_cctx.is_null() or
+        _kept_gctx.is_null() or _kept_cctx.is_null()
+      then
+        _fail("failed to create PCRE2 contexts" + _tag())
+        return
+      end
+
+      _canary_stats.reset()
+      _kept_stats.reset()
+
+      let canary =
+        Regex._create_with_ccontext("(?<n>a+)(b)?", _jit, _canary_cctx)?
+      _CheckJit(_h, canary, _jit)
+
+      let r1 = Regex._create_with_ccontext("(?<n>a+)(b)?", _jit, _kept_cctx)?
+      _CheckJit(_h, r1, _jit)
+      let r2 = Regex._create_with_ccontext("(?<n>a+)(b)?", _jit, _kept_cctx)?
+      _CheckJit(_h, r2, _jit)
+
+      _m_apply = r1("xaaa")?
+      _m_iter = r2.matches("xaaa").next()?
+      _kept_frees_before_gc = _kept_stats.frees
+
+      if not _h.assert_true(
+        _canary_stats.allocs > _canary_stats.frees,
+        "canary allocated" + _tag())
+      then
+        _fail("canary did not allocate" + _tag())
+        return
+      end
+      if not _h.assert_true(
+        _kept_stats.allocs > _kept_frees_before_gc,
+        "kept allocated" + _tag())
+      then
+        _fail("kept regexes did not allocate" + _tag())
+        return
+      end
+
+      @pony_triggergc(@pony_ctx())
+      _verify_kept()
+    else
+      _fail("setup failed" + _tag())
+    end
+
+  be _verify_kept() =>
+    try
+      let canary_ok =
+        _h.assert_eq[USize](
+          _canary_stats.allocs,
+          _canary_stats.frees,
+          "canary Regex finalized" + _tag())
+      if not canary_ok then
+        _dispose_matches()
+        _cleanup_contexts()
+        _h.complete(false)
+        return
+      end
+
+      let kept_ok =
+        _h.assert_eq[USize](
+          _kept_frees_before_gc,
+          _kept_stats.frees,
+          "kept Regex freed while Match alive" + _tag())
+      if not kept_ok then
+        _dispose_matches()
+        _cleanup_contexts()
+        _h.complete(false)
+        return
+      end
+
+      match (_m_apply, _m_iter)
+      | (let ma: Match, let mi: Match) =>
+        for (label, m) in [("apply", ma); ("iter", mi)].values() do
+          let msg = label + _tag()
+          _h.assert_eq[USize](3, m.end_pos(), msg + " end_pos")
+          _h.assert_eq[String]("aaa", m(0)?, msg + " m(0)")
+          _h.assert_eq[String]("aaa", m(1)?, msg + " m(1)")
+          _h.assert_eq[String]("aaa", m.find("n")?, msg + " find")
+          _h.assert_array_eq[String](["aaa"; ""], m.groups(), msg + " groups")
+        end
+      else
+        error
+      end
+
+      _dispose_matches()
+      @pony_triggergc(@pony_ctx())
+      _verify_released()
+    else
+      _fail("verify kept failed" + _tag())
+    end
+
+  be _verify_released() =>
+    let released_ok =
+      _h.assert_eq[USize](
+        _kept_stats.allocs,
+        _kept_stats.frees,
+        "kept Regex finalized after Match dropped" + _tag())
+    _cleanup_contexts()
+    if not released_ok then
+      _h.complete(false)
+      return
+    end
+    _next_mode()
+
+class \nodoc\ iso _TestMatchKeepsRegexAlive is UnitTest
+  """
+  A live `Match` (from `Regex.apply` or `MatchIterator.next()`) keeps its
+  `Regex` alive across actor GC, and the `Regex` is finalized once the `Match`
+  is dropped.
+  """
+  fun name(): String => "regex/Match/keeps-regex-alive"
+
+  fun apply(h: TestHelper) =>
+    h.long_test(5_000_000_000)
+    _MatchGcHolder(h)
