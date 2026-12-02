@@ -57,8 +57,6 @@ primitive RegexEndAnchored
   """
   A match must end at the end of the subject, not at the end of a line, even
   with `RegexMultiline`.
-
-  This option needs PCRE2 10.30 or later.
   """
   fun _bits(): U32 => 0x20000000 // PCRE2_ENDANCHORED
 
