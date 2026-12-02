@@ -130,7 +130,9 @@ primitive _PCRE2
   fun substitute_global(): U32 => 0x00000100  // PCRE2_SUBSTITUTE_GLOBAL
   fun not_empty(): U32 => 0x00000004          // PCRE2_NOTEMPTY
   fun not_empty_atstart(): U32 => 0x00000008  // PCRE2_NOTEMPTY_ATSTART
+  fun no_jit(): U32 => 0x00002000             // PCRE2_NO_JIT
   fun no_utf_check(): U32 => 0x40000000       // PCRE2_NO_UTF_CHECK
+  fun err_jit_stacklimit(): I32 => -46        // PCRE2_ERROR_JIT_STACKLIMIT
   fun err_no_memory(): I32 => -48             // PCRE2_ERROR_NOMEMORY
   fun info_argoptions(): U32 => 1             // PCRE2_INFO_ARGOPTIONS
   fun info_jitsize(): U32 => 10               // PCRE2_INFO_JITSIZE
@@ -350,7 +352,7 @@ class Regex
     len = out.space()
     var rc = I32(0)
 
-    repeat
+    while true do
       rc =
         @pcre2_substitute_8(
           _pattern,
@@ -365,12 +367,20 @@ class Regex
           out.cpointer(),
           addressof len)
 
-      if rc == _PCRE2.err_no_memory() then
+      if (rc == _PCRE2.err_jit_stacklimit()) and
+        ((opt and _PCRE2.no_jit()) == 0)
+      then
+        opt = opt or _PCRE2.no_jit()
+        // pcre2_substitute_8 overwrites len on error; restore buffer capacity.
+        len = out.space()
+      elseif rc == _PCRE2.err_no_memory() then
         len = out.space() * 2
         out.reserve(len)
         len = out.space()
+      else
+        break
       end
-    until rc != _PCRE2.err_no_memory() end
+    end
 
     if rc <= 0 then
       error
@@ -494,14 +504,27 @@ class Regex
     Run the pattern against `subject` into an existing match data block.
     Requires `_pattern` and `m` to be non-null.
     """
-    @pcre2_match_8(
-      _pattern,
-      subject.cpointer(),
-      subject.size(),
-      offset,
-      options,
-      m,
-      Pointer[U8])
+    let rc =
+      @pcre2_match_8(
+        _pattern,
+        subject.cpointer(),
+        subject.size(),
+        offset,
+        options,
+        m,
+        Pointer[U8])
+    if rc == _PCRE2.err_jit_stacklimit() then
+      @pcre2_match_8(
+        _pattern,
+        subject.cpointer(),
+        subject.size(),
+        offset,
+        options or _PCRE2.no_jit(),
+        m,
+        Pointer[U8])
+    else
+      rc
+    end
 
   fun _match(subject: ByteSeq box, offset: USize, options: U32)
     : Pointer[_Match] ?
