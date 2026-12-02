@@ -11,6 +11,7 @@ All notable changes to this library will be documented in this file. This projec
 - Fix `Regex.split` holding match data until garbage collection ([PR #118](https://github.com/ponylang/regex/pull/118))
 - Fix `(*NO_JIT)` matching, JIT UTF-8 and offset checks, and slow `matches` and `split` ([PR #120](https://github.com/ponylang/regex/pull/120))
 - Fix JIT stack limit failures on backtracking patterns ([PR #121](https://github.com/ponylang/regex/pull/121))
+- Enable PCRE2 JIT support in Windows builds ([PR #122](https://github.com/ponylang/regex/pull/122))
 
 ### Added
 
