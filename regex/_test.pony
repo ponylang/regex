@@ -63,6 +63,9 @@ actor \nodoc\ Main is TestList
     test(_TestNoJitVerb)
     test(_TestInvalidUtf8AndOffset)
     test(_TestJitStackLimit)
+    ifdef windows and x86 then
+      test(_TestWindowsJit)
+    end
 
 primitive \nodoc\ _JitAvailable
   fun apply(): Bool =>
@@ -1915,3 +1918,15 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
       h.assert_true(words == words_text, "words match" + tag')
       words.dispose()
     end
+
+class \nodoc\ iso _TestWindowsJit is UnitTest
+  """
+  PCRE2 built for Windows x86/x86-64 has JIT support enabled.
+  """
+  fun name(): String => "regex/Regex/windows-jit"
+
+  fun apply(h: TestHelper) ? =>
+    h.assert_true(_JitAvailable(), "PCRE2 JIT not enabled on Windows")
+    let r = Regex("a", true)?
+    h.assert_true(r._jit_active(), "JIT not active on Windows")
+    r.dispose()

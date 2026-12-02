@@ -88,21 +88,35 @@ function BuildTarget
     $binaryTimestamp = (Get-ChildItem -Path $binaryFile).LastWriteTimeUtc
   }
 
-  :buildFiles foreach ($file in (Get-ChildItem -Path $srcDir -Include "*.pony" -Recurse))
+  $needsBuild = $false
+  $pcre2LibTgt = Join-Path -Path $rootDir -ChildPath "pcre2-8.lib"
+  if ((Test-Path $pcre2LibTgt) -and ($binaryTimestamp -lt (Get-Item $pcre2LibTgt).LastWriteTimeUtc))
   {
-    if ($binaryTimestamp -lt $file.LastWriteTimeUtc)
+    $needsBuild = $true
+  }
+  else
+  {
+    foreach ($file in (Get-ChildItem -Path $srcDir -Include "*.pony" -Recurse))
     {
-      Write-Host "corral fetch"
-      $output = (corral fetch)
-      $output | ForEach-Object { Write-Host $_ }
-      if ($LastExitCode -ne 0) { throw "Error" }
-
-      Write-Host "corral run -- ponyc $configFlag $ponyArgs --cpu `"$Arch`" --output `"$buildDir`" `"$srcDir`""
-      $output = (corral run -- ponyc $configFlag $ponyArgs --cpu "$Arch" --output "$buildDir" "$srcDir")
-      $output | ForEach-Object { Write-Host $_ }
-      if ($LastExitCode -ne 0) { throw "Error" }
-      break buildFiles
+      if ($binaryTimestamp -lt $file.LastWriteTimeUtc)
+      {
+        $needsBuild = $true
+        break
+      }
     }
+  }
+
+  if ($needsBuild)
+  {
+    Write-Host "corral fetch"
+    $output = (corral fetch)
+    $output | ForEach-Object { Write-Host $_ }
+    if ($LastExitCode -ne 0) { throw "Error" }
+
+    Write-Host "corral run -- ponyc $configFlag $ponyArgs --cpu `"$Arch`" --output `"$buildDir`" `"$srcDir`""
+    $output = (corral run -- ponyc $configFlag $ponyArgs --cpu "$Arch" --output "$buildDir" "$srcDir")
+    $output | ForEach-Object { Write-Host $_ }
+    if ($LastExitCode -ne 0) { throw "Error" }
   }
 }
 
@@ -121,22 +135,36 @@ function BuildTest
     $testTimestamp = (Get-ChildItem -Path $testFile).LastWriteTimeUtc
   }
 
-  :testFiles foreach ($file in (Get-ChildItem -Path $srcDir -Include "*.pony" -Recurse))
+  $needsBuild = $false
+  $pcre2LibTgt = Join-Path -Path $rootDir -ChildPath "pcre2-8.lib"
+  if ((Test-Path $pcre2LibTgt) -and ($testTimestamp -lt (Get-Item $pcre2LibTgt).LastWriteTimeUtc))
   {
-    if ($testTimestamp -lt $file.LastWriteTimeUtc)
+    $needsBuild = $true
+  }
+  else
+  {
+    foreach ($file in (Get-ChildItem -Path $srcDir -Include "*.pony" -Recurse))
     {
-      Write-Host "corral fetch"
-      $output = (corral fetch)
-      $output | ForEach-Object { Write-Host $_ }
-      if ($LastExitCode -ne 0) { throw "Error" }
-
-      $testDir = Join-Path -Path $srcDir -ChildPath $testPath
-      Write-Host "corral run -- ponyc $configFlag $ponyArgs --cpu `"$Arch`" --output `"$buildDir`" `"$testDir`""
-      $output = (corral run -- ponyc $configFlag $ponyArgs --cpu "$Arch" --output "$buildDir" "$testDir")
-      $output | ForEach-Object { Write-Host $_ }
-      if ($LastExitCode -ne 0) { throw "Error" }
-      break testFiles
+      if ($testTimestamp -lt $file.LastWriteTimeUtc)
+      {
+        $needsBuild = $true
+        break
+      }
     }
+  }
+
+  if ($needsBuild)
+  {
+    Write-Host "corral fetch"
+    $output = (corral fetch)
+    $output | ForEach-Object { Write-Host $_ }
+    if ($LastExitCode -ne 0) { throw "Error" }
+
+    $testDir = Join-Path -Path $srcDir -ChildPath $testPath
+    Write-Host "corral run -- ponyc $configFlag $ponyArgs --cpu `"$Arch`" --output `"$buildDir`" `"$testDir`""
+    $output = (corral run -- ponyc $configFlag $ponyArgs --cpu "$Arch" --output "$buildDir" "$testDir")
+    $output | ForEach-Object { Write-Host $_ }
+    if ($LastExitCode -ne 0) { throw "Error" }
   }
 
   Write-Output "$testTarget.exe is built" # force function to return a list of outputs
@@ -147,8 +175,9 @@ function BuildLibs
 {
   $pcre2 = "pcre2-10.47"
   $pcre2LibTgt = Join-Path -Path $rootDir -ChildPath "pcre2-8.lib"
+  $pcre2Stamp = Join-Path -Path $libsDir -ChildPath "$pcre2-jit.stamp"
 
-  if (-not (Test-Path $pcre2LibTgt))
+  if ((-not (Test-Path $pcre2LibTgt)) -or (-not (Test-Path $pcre2Stamp)))
   {
     $pcre2Src = Join-Path -Path $libsDir -ChildPath $pcre2
 
@@ -166,18 +195,21 @@ function BuildLibs
     # copy it to `pcre2-8.lib` below so Pony's `use "lib:pcre2-8"` finds it.
     $pcre2Lib = Join-Path -Path $libsDir -ChildPath "lib/pcre2-8-static.lib"
 
-    if (-not (Test-Path $pcre2Lib))
+    if ((-not (Test-Path $pcre2Lib)) -or (-not (Test-Path $pcre2Stamp)))
     {
       Push-Location $pcre2Src
-      cmake.exe $pcre2Src -Thost=x64 -A x64 -DCMAKE_INSTALL_PREFIX="$libsDir" -DCMAKE_BUILD_TYPE="Release"
+      if (Test-Path "CMakeCache.txt") { Remove-Item -Force "CMakeCache.txt" }
+      if (Test-Path "CMakeFiles") { Remove-Item -Recurse -Force "CMakeFiles" }
+      cmake.exe $pcre2Src -Thost=x64 -A x64 -DCMAKE_INSTALL_PREFIX="$libsDir" -DCMAKE_BUILD_TYPE="Release" -DPCRE2_SUPPORT_JIT=ON
       if ($LastExitCode -ne 0) { Pop-Location; throw "Error configuring $pcre2" }
-      cmake.exe --build . --target install --config Release
+      cmake.exe --build . --target install --config Release --clean-first
       if ($LastExitCode -ne 0) { Pop-Location; throw "Error building $pcre2" }
       Pop-Location
     }
 
     # copy to the root dir (i.e. PONYPATH) for linking
     Copy-Item -Force -Path $pcre2Lib -Destination $pcre2LibTgt
+    Set-Content -Path $pcre2Stamp -Value "PCRE2_SUPPORT_JIT=ON"
   }
 }
 

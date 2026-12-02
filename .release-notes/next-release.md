@@ -76,7 +76,7 @@ Patterns that use `(*NO_JIT)` now match when `jit` is `true`. Previously, `eq`, 
 
 When `jit` is `true`, matching now rejects invalid UTF-8 subjects and out-of-range or mid-character offsets instead of returning wrong matches, reading past the subject, or crashing. JIT and non-JIT matching now reject the same invalid inputs.
 
-`Regex.matches` and `Regex.split` previously took quadratic time on long subjects with many matches when JIT was disabled or unavailable (such as on Windows). They no longer slow down quadratically as the number of matches grows.
+`Regex.matches` and `Regex.split` previously took quadratic time on long subjects with many matches when JIT was disabled or unavailable. They no longer slow down quadratically as the number of matches grows.
 
 ## Fix JIT stack limit failures on backtracking patterns
 
