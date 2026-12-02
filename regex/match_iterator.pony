@@ -74,24 +74,7 @@ class MatchIterator is Iterator[Match]
 
   fun _step(m: Match box): (Bool, USize, U32) =>
     """
-    Computes where the attempt after `m` starts, following
-    `pcre2_next_match()` from PCRE2 10.47. Returns whether there is a next
-    attempt, its offset and its options. One difference: when `\K` inside a
-    lookaround makes the match end where its attempt started, this moves on
-    by one character, where `pcre2_next_match()` moves over a whole `\r\n`
-    under the CRLF, ANY and ANYCRLF newline conventions.
+    Computes where the attempt after `m` starts.
     """
-    let attempt_start = _attempt_offset
     (let match_start, let match_end) = m._bounds()
-
-    if (match_start != attempt_start) and (match_end == attempt_start) then
-      // `\K` inside a lookaround can report a match that does not start at its
-      // attempt but ends there. Move on by one character to make progress.
-      ( attempt_start < _subject.size()
-      , _NextCharBoundary(_subject, attempt_start)
-      , 0 )
-    elseif match_start == match_end then
-      (match_end < _subject.size(), match_end, _PCRE2.not_empty_atstart())
-    else
-      (true, match_end, 0)
-    end
+    _NextMatchStep(_subject, _attempt_offset, match_start, match_end)
