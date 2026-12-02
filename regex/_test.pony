@@ -62,6 +62,7 @@ actor \nodoc\ Main is TestList
     test(_TestNeverBackslashC)
     test(_TestNoJitVerb)
     test(_TestInvalidUtf8AndOffset)
+    test(_TestJitStackLimit)
 
 primitive \nodoc\ _JitAvailable
   fun apply(): Bool =>
@@ -1788,4 +1789,129 @@ class \nodoc\ iso _TestInvalidUtf8AndOffset is UnitTest
         rlb_comma.split(bad_prefix2, 2)?,
         "lb ok split" + tag')
       rlb_comma.dispose()
+    end
+
+primitive \nodoc\ _AssertRawJitStackLimit
+  """
+  Verifies that a raw JIT match of `pattern` against `subject` returns
+  `PCRE2_ERROR_JIT_STACKLIMIT` when PCRE2 has JIT support.
+  """
+  fun apply(
+    h: TestHelper,
+    pattern: String,
+    subject: String,
+    what: String,
+    options: U32 = 0)
+  =>
+    if not _JitAvailable() then return end
+    let code = _Compile(pattern, 0)
+    h.assert_false(code.is_null(), "raw compile " + what)
+    let jrc = @pcre2_jit_compile_8(code, _PCRE2.jit_complete())
+    h.assert_eq[I32](0, jrc, "raw jit compile " + what)
+    let m = @pcre2_match_data_create_from_pattern_8(code, Pointer[U8])
+    h.assert_false(m.is_null(), "raw match data " + what)
+    let rc =
+      @pcre2_match_8(
+        code, subject.cpointer(), subject.size(), 0, options, m, Pointer[U8])
+    @pcre2_match_data_free_8(m)
+    @pcre2_code_free_8(code)
+    h.assert_eq[I32](_PCRE2.err_jit_stacklimit(), rc, "raw stacklimit " + what)
+
+class \nodoc\ iso _TestJitStackLimit is UnitTest
+  """
+  Matching and replacement return the same results whether `jit` is true or
+  false when backtracking exceeds PCRE2's default JIT stack.
+  """
+  fun name(): String => "regex/Regex/jit-stack-limit"
+
+  fun apply(h: TestHelper) ? =>
+    let a1600: String = "a" * 1600
+    let subj: String = a1600 + "c"
+    let two: String = subj + subj
+    let delimited: String = "x" + subj + "y" + subj + "z"
+    let nullable_split_subj: String = "x" + subj + "y"
+    let expand_val: String = "0" * 4000
+    let expand_two: String = "0" * 8000
+    let bad: String = a1600 + "x"
+    let words_text: String = ("ab " * 999) + "ab"
+
+    _AssertRawJitStackLimit(h, "(a|b)*c", subj, "(a|b)*c")
+    _AssertRawJitStackLimit(h, "^(a|b)*$", a1600, "^(a|b)*$ match")
+    _AssertRawJitStackLimit(h, "^(a|b)*$", bad, "^(a|b)*$ nomatch")
+    _AssertRawJitStackLimit(h, "^(\\w+\\s?)*$", words_text, "words")
+    _AssertRawJitStackLimit(
+      h,
+      "|(a|b)*c",
+      subj,
+      "nullable not_empty_atstart",
+      _PCRE2.not_empty_atstart())
+    _AssertRawJitStackLimit(
+      h,
+      "|(a|b)*c",
+      nullable_split_subj,
+      "nullable not_empty",
+      _PCRE2.not_empty())
+
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let r = Regex("(a|b)*c", jit)?
+      _CheckJit(h, r, jit)
+      h.assert_true(r == subj, "eq match" + tag')
+      h.assert_false(r != subj, "ne match" + tag')
+
+      let m = r(subj)?
+      h.assert_eq[String](subj, m(0)?, "apply whole" + tag')
+      h.assert_eq[String]("a", m(1)?, "apply group 1" + tag')
+      m.dispose()
+
+      let two_matches = _Iterate(h, r.matches(two), two, "matches" + tag')?
+      h.assert_array_eq[String](
+        ["0,1601"; "1601,3202"], two_matches, "matches" + tag')
+      h.assert_array_eq[String](
+        ["x"; "y"; "z"], r.split(delimited)?, "split" + tag')
+
+      let shrunk = r.replace(subj, "X")?
+      h.assert_eq[String]("X", consume shrunk, "replace shrink" + tag')
+      let expanded = r.replace(subj, expand_val)?
+      h.assert_eq[String](expand_val, consume expanded, "replace expand" + tag')
+      let global_shrunk = r.replace(two, "X" where global = true)?
+      h.assert_eq[String]("XX", consume global_shrunk, "replace global" + tag')
+      let grow_then_limit =
+        r.replace("c" + subj, expand_val where global = true)?
+      h.assert_eq[String](
+        expand_two, consume grow_then_limit, "replace grow then limit" + tag')
+      r.dispose()
+
+      let nullable = Regex("|(a|b)*c", jit)?
+      _CheckJit(h, nullable, jit)
+      let null_matches =
+        _Iterate(h, nullable.matches(subj), subj, "nullable matches" + tag')?
+      h.assert_array_eq[String](
+        ["0,0"; "0,1601"; "1601,1601"], null_matches, "nullable matches" + tag')
+      h.assert_array_eq[String](
+        ["x"; "y"],
+        nullable.split(nullable_split_subj)?,
+        "nullable split" + tag')
+      nullable.dispose()
+
+      let nomatch = Regex("^(a|b)*$", jit)?
+      _CheckJit(h, nomatch, jit)
+      h.assert_true(nomatch == a1600, "nomatch control" + tag')
+      h.assert_false(nomatch == bad, "nomatch eq" + tag')
+      h.assert_true(nomatch != bad, "nomatch ne" + tag')
+      h.assert_error({() ? => nomatch(bad)? }, "nomatch apply" + tag')
+      let no_matches =
+        _Iterate(h, nomatch.matches(bad), bad, "nomatch matches" + tag')?
+      h.assert_eq[USize](0, no_matches.size(), "nomatch matches" + tag')
+      h.assert_array_eq[String](
+        [bad], nomatch.split(bad)?, "nomatch split" + tag')
+      h.assert_error(
+        {() ? => nomatch.replace(bad, "X")? }, "nomatch replace" + tag')
+      nomatch.dispose()
+
+      let words = Regex("^(\\w+\\s?)*$", jit)?
+      _CheckJit(h, words, jit)
+      h.assert_true(words == words_text, "words match" + tag')
+      words.dispose()
     end
