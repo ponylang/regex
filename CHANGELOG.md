@@ -14,6 +14,7 @@ All notable changes to this library will be documented in this file. This projec
 - Enable PCRE2 JIT support in Windows builds ([PR #122](https://github.com/ponylang/regex/pull/122))
 - Make global `Regex.replace` consistent across PCRE2 versions ([PR #124](https://github.com/ponylang/regex/pull/124))
 - Fix `Match` memory safety after disposal and garbage collection ([PR #123](https://github.com/ponylang/regex/pull/123))
+- Fix `Match.find` truncating capture names at NUL bytes ([PR #132](https://github.com/ponylang/regex/pull/132))
 
 ### Added
 
