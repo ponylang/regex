@@ -11,6 +11,7 @@ All notable changes to this library will be documented in this file. This projec
 ### Added
 
 - Add `Match.end_pos_exclusive()` ([PR #108](https://github.com/ponylang/regex/pull/108))
+- Add compile options to `Regex.create` ([PR #110](https://github.com/ponylang/regex/pull/110))
 
 ### Changed
 
