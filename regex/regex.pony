@@ -477,7 +477,7 @@ class Regex
     after the current behavior ends.
     """
     let m = _match(subject, offset, U32(0))?
-    Match._create(subject, m)
+    Match._create(this, subject, m)
 
   fun replace[A: (ResizableSeq[U8] iso & ByteSeq iso) = String iso](
     subject: ByteSeq,
@@ -697,7 +697,10 @@ class Regex
 
   fun ref dispose() =>
     """
-    Free the underlying PCRE2 data.
+    Free the underlying PCRE2 data. After `dispose()`, existing `Match` objects
+    from this `Regex` keep their `size()`, `start_pos()`, `end_pos()`, and
+    `end_pos_exclusive()` values, raise an error from `apply` and `find`, and
+    return an empty array from `groups()`.
     """
     if not _pattern.is_null() then
       @pcre2_code_free_8(_pattern)
