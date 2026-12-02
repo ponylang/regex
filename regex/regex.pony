@@ -238,6 +238,23 @@ class Regex
 
     _jit = jit and (@pcre2_jit_compile_8(_pattern, 1) == 0)
 
+  new _create_with_ccontext(
+    from: ByteSeq box,
+    jit: Bool,
+    ccontext: Pointer[_CompileContext] tag)
+    ?
+  =>
+    """
+    Compile a regular expression with a caller-supplied compile context.
+    """
+    _pattern = _Compile(from, 0, ccontext)
+
+    if _pattern.is_null() then
+      error
+    end
+
+    _jit = jit and (@pcre2_jit_compile_8(_pattern, 1) == 0)
+
   fun matches(subject: String): MatchIterator =>
     """
     Creates a match iterator from the regular expression that will iterate
@@ -250,6 +267,12 @@ class Regex
     The `RegexAnchored` and `RegexEndAnchored` options apply to every search
     that the iterator makes. Each search after the first starts where the
     previous match ended.
+
+    When you iterate over many matches, call `dispose()` on each `Match` after
+    you read it. `dispose()` frees the PCRE2 match data during the loop.
+    Without calling `dispose()`, the match data stays allocated until garbage
+    collection runs after the current behavior ends. `MatchIterator` prefetches
+    one `Match` ahead, so use `Regex.apply` when you need only the first match.
     """
     MatchIterator(this, subject)
 
@@ -278,6 +301,11 @@ class Regex
     Match the supplied string, starting at the given offset. Returns a Match
     object that can give precise match details. Raises an error if there is no
     match.
+
+    When you match in a loop, call `dispose()` on each `Match` after you read
+    it. `dispose()` frees the PCRE2 match data during the loop. Without calling
+    `dispose()`, the match data stays allocated until garbage collection runs
+    after the current behavior ends.
     """
     let m = _match(subject, offset, U32(0))?
     Match._create(subject, m)
@@ -369,14 +397,18 @@ class Regex
     let out = recover Array[String] end
     var off = offset
 
-    try
+    if off < subject.size() then
+      let m = @pcre2_match_data_create_from_pattern_8(_pattern, Pointer[U8])
+      if m.is_null() then
+        error
+      end
+
       while off < subject.size() do
-        let m =
-          Match._create(
-            subject,
-            _match(subject, off, _PCRE2.not_empty())?)
-        let match_start = m._ovector(0)
-        let match_end = m._ovector(1)
+        if _match_into(m, subject, off, _PCRE2.not_empty()) <= 0 then
+          out.push(subject.substring(off.isize()))
+          break
+        end
+        (let match_start, let match_end) = _Ovector.bounds(m)
         out.push(subject.substring(off.isize(), match_start.isize()))
         off =
           if match_end > off then
@@ -385,8 +417,8 @@ class Regex
             _NextCharBoundary(subject, off)
           end
       end
-    else
-      out.push(subject.substring(off.isize()))
+
+      @pcre2_match_data_free_8(m)
     end
 
     out
@@ -434,6 +466,37 @@ class Regex
     @pcre2_pattern_info_8(_pattern, _PCRE2.info_argoptions(), addressof options)
     options
 
+  fun _match_into(
+    m: Pointer[_Match],
+    subject: ByteSeq box,
+    offset: USize,
+    options: U32)
+    : I32
+  =>
+    """
+    Run the pattern against `subject` into an existing match data block.
+    Requires `_pattern` and `m` to be non-null.
+    """
+    if _jit then
+      @pcre2_jit_match_8(
+        _pattern,
+        subject.cpointer(),
+        subject.size(),
+        offset,
+        options,
+        m,
+        Pointer[U8])
+    else
+      @pcre2_match_8(
+        _pattern,
+        subject.cpointer(),
+        subject.size(),
+        offset,
+        options,
+        m,
+        Pointer[U8])
+    end
+
   fun _match(subject: ByteSeq box, offset: USize, options: U32)
     : Pointer[_Match] ?
   =>
@@ -445,31 +508,12 @@ class Regex
       error
     end
 
-    let m =
-      @pcre2_match_data_create_from_pattern_8(_pattern, Pointer[U8])
+    let m = @pcre2_match_data_create_from_pattern_8(_pattern, Pointer[U8])
+    if m.is_null() then
+      error
+    end
 
-    let rc =
-      if _jit then
-        @pcre2_jit_match_8(
-          _pattern,
-          subject.cpointer(),
-          subject.size(),
-          offset,
-          options,
-          m,
-          Pointer[U8])
-      else
-        @pcre2_match_8(
-          _pattern,
-          subject.cpointer(),
-          subject.size(),
-          offset,
-          options,
-          m,
-          Pointer[U8])
-      end
-
-    if rc <= 0 then
+    if _match_into(m, subject, offset, options) <= 0 then
       @pcre2_match_data_free_8(m)
       error
     end
