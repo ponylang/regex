@@ -1,5 +1,5 @@
 use @pcre2_get_ovector_count_8[U32](match_data: Pointer[_Match] tag)
-use @pcre2_get_ovector_pointer_8[Pointer[USize]](
+use @pcre2_get_ovector_pointer_8[NullablePointer[_OvectorPair] box](
   match_data: Pointer[_Match] tag)
 use @pcre2_substring_length_bynumber_8[I32](match_data: Pointer[_Match] tag,
   number: U32, length: Pointer[USize])
@@ -12,15 +12,24 @@ use @pcre2_substring_copy_byname_8[I32](match_data: Pointer[_Match] tag,
 
 primitive _Match
 
+struct _OvectorPair
+  """
+  First pair (`ovector[0]`, `ovector[1]`) from `pcre2_get_ovector_pointer_8`.
+  Layout must match `PCRE2_SIZE[2]` (`start`, then `finish`, no extra fields);
+  changing the layout yields wrong offsets or out-of-bounds reads.
+  """
+  var start: USize = 0
+  var finish: USize = 0
+
 primitive _Ovector
   """
   Reads the match start and exclusive end offsets from a match data block's
-  offset vector.
+  offset vector. Requires `m` to be non-null and to hold a successful match.
   """
   fun bounds(m: Pointer[_Match] tag): (USize, USize) =>
     try
-      let ov = Array[USize].from_cpointer(@pcre2_get_ovector_pointer_8(m), 2)
-      (ov(0)?, ov(1)?)
+      let ov = @pcre2_get_ovector_pointer_8(m)()?
+      (ov.start, ov.finish)
     else
       _Unreachable()
       (0, 0)
