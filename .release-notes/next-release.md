@@ -84,3 +84,11 @@ When `jit` is `true`, matching now rejects invalid UTF-8 subjects and out-of-ran
 
 Previously, `eq`, `ne`, `apply`, `matches`, `split`, and `replace` treated subjects with around 1,000 repetitions as non-matching for patterns such as `(a|b)*c` and `^(\w+\s?)*$` when `jit` was `true`, even though the same calls matched when `jit` was `false`. These methods now return the same result whether `jit` is `true` or `false`.
 
+## Enable PCRE2 JIT support in Windows builds
+
+`Regex` now uses JIT matching on Windows when `jit` is `true`.
+
+Previously, `.\make.ps1 libs`, `corral fetch`, and `corral update` built PCRE2 on Windows without JIT support. `Regex` always ran without JIT even when `jit` was `true`.
+
+When you upgrade an existing Windows checkout or dependent project, running `.\make.ps1 libs`, `corral fetch`, or `corral update` automatically rebuilds PCRE2 with JIT support.
+
