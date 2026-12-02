@@ -13,11 +13,13 @@ class \nodoc\ _AllocCounter
   var allocs: USize = 0
   var frees: USize = 0
   var fail: Bool = false
+  var fail_at: (USize | None) = None
 
   fun ref reset() =>
     allocs = 0
     frees = 0
     fail = false
+    fail_at = None
 
 actor \nodoc\ Main is TestList
   new create(env: Env) => PonyTest(env, this)
@@ -63,6 +65,7 @@ actor \nodoc\ Main is TestList
     test(_TestNoJitVerb)
     test(_TestInvalidUtf8AndOffset)
     test(_TestJitStackLimit)
+    test(_TestGlobalReplaceConsistency)
     ifdef windows and x86 then
       test(_TestWindowsJit)
     end
@@ -1880,6 +1883,11 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
       h.assert_eq[String](expand_val, consume expanded, "replace expand" + tag')
       let global_shrunk = r.replace(two, "X" where global = true)?
       h.assert_eq[String]("XX", consume global_shrunk, "replace global" + tag')
+      let global_self = r.replace(subj, "$0" where global = true)?
+      h.assert_eq[String](subj, consume global_self, "replace $0" + tag')
+      let match_then_nomatch = r.replace("c" + bad, "X" where global = true)?
+      h.assert_eq[String](
+        "X" + bad, consume match_then_nomatch, "replace match+nomatch" + tag')
       let grow_then_limit =
         r.replace("c" + subj, expand_val where global = true)?
       h.assert_eq[String](
@@ -1896,6 +1904,8 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
         ["x"; "y"],
         nullable.split(nullable_split_subj)?,
         "nullable split" + tag')
+      let null_replaced = nullable.replace(subj, "X" where global = true)?
+      h.assert_eq[String]("XXX", consume null_replaced, "nullable repl" + tag')
       nullable.dispose()
 
       let nomatch = Regex("^(a|b)*$", jit)?
@@ -1911,6 +1921,9 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
         [bad], nomatch.split(bad)?, "nomatch split" + tag')
       h.assert_error(
         {() ? => nomatch.replace(bad, "X")? }, "nomatch replace" + tag')
+      h.assert_error(
+        {() ? => nomatch.replace(bad, "X" where global = true)? },
+        "nomatch global replace" + tag')
       nomatch.dispose()
 
       let words = Regex("^(\\w+\\s?)*$", jit)?
@@ -1930,3 +1943,355 @@ class \nodoc\ iso _TestWindowsJit is UnitTest
     let r = Regex("a", true)?
     h.assert_true(r._jit_active(), "JIT not active on Windows")
     r.dispose()
+
+class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
+  """
+  Global `Regex.replace` follows `MatchIterator`'s PCRE2 10.47 step rule
+  across all PCRE2 versions, handles backreferences, buffer growth, offsets,
+  `Array[U8]`, and error paths, and frees every PCRE2 allocation.
+  """
+  fun name(): String => "regex/Regex.replace/global-consistency"
+
+  fun _oracle_replace(r: Regex box, subject: String): String =>
+    let it = r.matches(subject)
+    if not it.has_next() then
+      return "error"
+    end
+    let out = recover trn String(subject.size()) end
+    var copy_from: USize = 0
+    for m in it do
+      let start = m.start_pos()
+      let finish = m.end_pos_exclusive()
+      m.dispose()
+      out.append(subject, copy_from, start - copy_from)
+      out.append("X")
+      copy_from = finish
+    end
+    out.append(subject, copy_from, subject.size() - copy_from)
+    consume out
+
+  fun _check_case(
+    h: TestHelper,
+    pattern: String,
+    subject: String,
+    expected: String,
+    jit: Bool,
+    options: Array[RegexCompileOption] val = [])
+    ?
+  =>
+    let r = Regex(pattern, jit, options)?
+    _CheckJit(h, r, jit)
+    let got = r.replace(subject, "X" where global = true)?
+    let msg: String = pattern + " / " + subject + " jit=" + jit.string()
+    h.assert_eq[String](expected, consume got, msg)
+    r.dispose()
+
+  fun _check_optional_token(
+    h: TestHelper,
+    pattern: String,
+    subject: String,
+    replacement: String,
+    expected_global: String,
+    jit: Bool,
+    label': String)
+    ?
+  =>
+    let r = Regex(pattern, jit)?
+    _CheckJit(h, r, jit)
+    let supported =
+      try
+        r.replace(subject, replacement)?
+        true
+      else
+        false
+      end
+    if supported then
+      let got = r.replace(subject, replacement where global = true)?
+      h.assert_eq[String](expected_global, consume got, label')
+    else
+      h.assert_error(
+        {() ? => r.replace(subject, replacement where global = true)? },
+        label' + " unsupported")
+    end
+    r.dispose()
+
+  fun apply(h: TestHelper) ? =>
+    let anchored: Array[RegexCompileOption] val = [RegexAnchored]
+    let end_anchored: Array[RegexCompileOption] val = [RegexEndAnchored]
+    let bad_utf8: String =
+      String.from_array(recover val [as U8: 0xFF; 0xFE] end)
+
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      _check_case(h, "\\Ga*", "baa", "Xbaa", jit)?
+      _check_case(h, "\\Gx?", "ab", "Xab", jit)?
+      _check_case(h, "(*COMMIT)x?", "ab", "Xab", jit)?
+      _check_case(h, "(?:a+(*COMMIT)b)??", "aac", "Xaac", jit)?
+      _check_case(h, "a*", "baa", "Xbaa", jit, anchored)?
+      _check_case(h, "a*", "ba", "bXX", jit, end_anchored)?
+      _check_case(h, "(*CRLF)x*|\\n", "a\r\nb", "XaX\rXXXbX", jit)?
+
+      _check_case(h, "x*", "ab", "XaXbX", jit)?
+      _check_case(h, "a*", "baa", "XbXX", jit)?
+      _check_case(h, "a*", "a", "XX", jit)?
+      _check_case(h, "a*", "", "X", jit)?
+      _check_case(h, "a\\K", "aaa", "aXaXaX", jit)?
+      _check_case(h, "", "a😀b", "XaX😀XbX", jit)?
+
+      let r_word = Regex("(?<w>[a-z]+)", jit)?
+      _CheckJit(h, r_word, jit)
+      let expanded =
+        r_word.replace("hi yo", "[$1:${w}:$$:$0]" where global = true)?
+      h.assert_eq[String](
+        "[hi:hi:$:hi] [yo:yo:$:yo]", consume expanded, "backrefs" + tag')
+      let emptied = r_word.replace("hi yo", "" where global = true)?
+      h.assert_eq[String](" ", consume emptied, "empty repl" + tag')
+
+      let s64: String = "a" * 64
+      let s70: String = "b" * 70
+      let s100: String = "c" * 100
+      let s127: String = "d" * 127
+      let s130: String = "e" * 130
+      let r_lit = Regex("x", jit)?
+      _CheckJit(h, r_lit, jit)
+      let lit64 = r_lit.replace("x,x", s64 where global = true)?
+      h.assert_eq[String](s64 + "," + s64, consume lit64, "lit64" + tag')
+      let lit100 = r_lit.replace("x,x", s100 where global = true)?
+      h.assert_eq[String](s100 + "," + s100, consume lit100, "lit100" + tag')
+      r_lit.dispose()
+
+      let r_cap = Regex("([a-z]+)", jit)?
+      _CheckJit(h, r_cap, jit)
+      let exp64 = r_cap.replace(s64, "$1" where global = true)?
+      h.assert_eq[String](s64, consume exp64, "exp64" + tag')
+      let exp_grow =
+        r_cap.replace(s70 + "," + s127, "$1" where global = true)?
+      h.assert_eq[String](s70 + "," + s127, consume exp_grow, "exp127" + tag')
+      let exp_grow2 =
+        r_cap.replace(s70 + "," + s130, "$1" where global = true)?
+      h.assert_eq[String](s70 + "," + s130, consume exp_grow2, "exp130" + tag')
+      let exp_shrink =
+        r_cap.replace(s127 + ",z", "$1" where global = true)?
+      h.assert_eq[String](s127 + ",z", consume exp_shrink, "shrink" + tag')
+      let exp300 = r_cap.replace(s100, "$1$1$1" where global = true)?
+      h.assert_eq[String](s100 + s100 + s100, consume exp300, "exp300" + tag')
+      r_cap.dispose()
+
+      let r_shrink0 = Regex("(a*)b", jit)?
+      _CheckJit(h, r_shrink0, jit)
+      let shrink0 = r_shrink0.replace("aaab,b", "$1" where global = true)?
+      h.assert_eq[String]("aaa,", consume shrink0, "shrink to empty" + tag')
+      r_shrink0.dispose()
+
+      // Feature-probed tokens (PCRE2 10.36+ $*MARK, 10.45+ $`, $', $_).
+      _check_optional_token(
+        h,
+        "a(*:M1)|b(*:M2)",
+        "ab",
+        "$*MARK",
+        "M1M2",
+        jit,
+        "mark" + tag')?
+      _check_optional_token(
+        h,
+        "x",
+        "axbxc",
+        "[$`:$':$_]",
+        "a[a:bxc:axbxc]b[axb:c:axbxc]c",
+        jit,
+        "subj-tokens" + tag')?
+
+      let r_unset = Regex("a|(b)", jit)?
+      _CheckJit(h, r_unset, jit)
+      h.assert_error(
+        {() ? => r_unset.replace("a", "$1" where global = true)? },
+        "unset cap 1st" + tag')
+      h.assert_error(
+        {() ? => r_unset.replace("ba", "$1" where global = true)? },
+        "unset cap 2nd" + tag')
+      r_unset.dispose()
+
+      let subj_arr: Array[U8] val = "hi yo".array()
+      let got_arr =
+        r_word.replace[Array[U8] iso](subj_arr, "X" where global = true)?
+      h.assert_array_eq[U8](
+        "X X".array(), consume got_arr, "array out" + tag')
+      r_word.dispose()
+
+      let r_a = Regex("a", jit)?
+      _CheckJit(h, r_a, jit)
+      let off2 = r_a.replace("aaa", "X", 2 where global = true)?
+      h.assert_eq[String]("aaX", consume off2, "offset 2" + tag')
+      h.assert_error(
+        {() ? => r_a.replace("aaa", "X", 4 where global = true)? },
+        "offset 4" + tag')
+      h.assert_error(
+        {() ? => r_a.replace("éa", "X", 1 where global = true)? },
+        "mid utf8 offset" + tag')
+
+      h.assert_error(
+        {() ? => r_a.replace("bbb", "X" where global = true)? },
+        "nomatch" + tag')
+      h.assert_error(
+        {() ? => r_a.replace("a" + bad_utf8, "X" where global = true)? },
+        "bad subject utf8 tail" + tag')
+      h.assert_error(
+        {() ? => r_a.replace(bad_utf8 + "a", "X" where global = true)? },
+        "bad subject utf8 head" + tag')
+      h.assert_error(
+        {() ? => r_a.replace("aaa", bad_utf8 where global = true)? },
+        "bad value utf8" + tag')
+      h.assert_error(
+        {() ? => r_a.replace("aaa", "${bad" where global = true)? },
+        "bad $ syntax" + tag')
+      r_a.dispose()
+      h.assert_error(
+        {() ? => r_a.replace("aaa", "X" where global = true)? },
+        "disposed" + tag')
+
+      let r_astar = Regex("a*", jit)?
+      _CheckJit(h, r_astar, jit)
+      let off_end = r_astar.replace("aaa", "X", 3 where global = true)?
+      h.assert_eq[String]("aaaX", consume off_end, "offset end" + tag')
+      r_astar.dispose()
+
+      // Match error on 2nd match aborts global replace instead of truncating.
+      let r_lim = Regex("(*LIMIT_MATCH=10)x|(?:a+)+b", jit)?
+      _CheckJit(h, r_lim, jit)
+      let lim_subj = "x aaaaaaaaaaaaaaaac"
+      let single_ok = r_lim.replace(lim_subj, "X")?
+      h.assert_eq[String](
+        "X aaaaaaaaaaaaaaaac", consume single_ok, "limit single" + tag')
+      h.assert_error(
+        {() ? => r_lim.replace(lim_subj, "X" where global = true)? },
+        "limit 2nd match" + tag')
+      r_lim.dispose()
+
+      let r_bsk_ok = Regex._create_allow_lookaround_bsk("(?=a\\Kb)a", jit)?
+      _CheckJit(h, r_bsk_ok, jit)
+      let bsk_out = r_bsk_ok.replace("ab", "X" where global = true)?
+      h.assert_eq[String]("aXb", consume bsk_out, "bsk ok" + tag')
+      r_bsk_ok.dispose()
+
+      let r_bsk_rev = Regex._create_allow_lookaround_bsk("(?=ab\\K)a", jit)?
+      _CheckJit(h, r_bsk_rev, jit)
+      h.assert_error(
+        {() ? => r_bsk_rev.replace("ab", "X" where global = true)? },
+        "bsk start > end" + tag')
+      r_bsk_rev.dispose()
+
+      let r_bsk_lb = Regex._create_allow_lookaround_bsk("(?<=\\Ka)a", jit)?
+      _CheckJit(h, r_bsk_lb, jit)
+      h.assert_error(
+        {() ? => r_bsk_lb.replace("aaa", "X" where global = true)? },
+        "bsk start < copy_from" + tag')
+      r_bsk_lb.dispose()
+
+      let oracle_patterns =
+        [ "\\Ga*"; "\\Gx?"; "(*COMMIT)x?"; "(?:a+(*COMMIT)b)??"
+          "a*"; "x*"; "a\\K"; "a|b"; ""; "(?=a)" ]
+      let oracle_subjects = [""; "a"; "ab"; "baa"; "aac"; "a😀b"]
+      for p in oracle_patterns.values() do
+        let ro = Regex(p, jit)?
+        _CheckJit(h, ro, jit)
+        for s in oracle_subjects.values() do
+          let expected = _oracle_replace(ro, s)
+          let actual =
+            try
+              ro.replace(s, "X" where global = true)?
+            else
+              "error"
+            end
+          h.assert_eq[String](
+            expected, actual, "oracle " + p + " / " + s + tag')
+        end
+        ro.dispose()
+      end
+    end
+
+    let alloc_fn =
+      @{(size: USize, data: _AllocCounter ref): Pointer[U8] =>
+        match data.fail_at
+        | let n: USize if data.allocs == n => return Pointer[U8]
+        end
+        data.allocs = data.allocs + 1
+        @malloc(size)
+      }
+    let free_fn =
+      @{(ptr: Pointer[U8], data: _AllocCounter ref) =>
+        if not ptr.is_null() then
+          data.frees = data.frees + 1
+          @free(ptr)
+        end
+      }
+    let stats: _AllocCounter ref = _AllocCounter
+    let gctx = @pcre2_general_context_create_8(alloc_fn, free_fn, stats)
+    h.assert_false(gctx.is_null(), "general context created")
+    let cctx = @pcre2_compile_context_create_8(gctx)
+    h.assert_false(cctx.is_null(), "compile context created")
+
+    var alloc_ok = true
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+      try
+        let ra = Regex._create_with_ccontext(",", jit, cctx)?
+        try
+          _CheckJit(h, ra, jit)
+
+          stats.reset()
+          let one = ra.replace("a,b", ";" where global = true)?
+          h.assert_eq[String]("a;b", consume one, "alloc one" + tag')
+          let one_allocs = stats.allocs
+          h.assert_true(one_allocs > 0, "alloc one > 0" + tag')
+          h.assert_eq[USize](one_allocs, stats.frees, "alloc one freed" + tag')
+
+          stats.reset()
+          let fifty = ra.replace("a," * 50, ";" where global = true)?
+          h.assert_eq[String]("a;" * 50, consume fifty, "alloc fifty" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "alloc fifty freed" + tag')
+
+          stats.reset()
+          h.assert_error(
+            {() ? => ra.replace("no commas", ";" where global = true)? },
+            "alloc nomatch" + tag')
+          h.assert_eq[USize](stats.allocs, stats.frees, "nomatch freed" + tag')
+
+          stats.reset()
+          h.assert_error(
+            {() ? => ra.replace(bad_utf8 + ",", ";" where global = true)? },
+            "alloc bad utf8" + tag')
+          h.assert_eq[USize](stats.allocs, stats.frees, "bad utf8 freed" + tag')
+
+          stats.reset()
+          h.assert_error(
+            {() ? => ra.replace("a,b", "${bad" where global = true)? },
+            "alloc bad repl" + tag')
+          h.assert_eq[USize](stats.allocs, stats.frees, "bad repl freed" + tag')
+
+          var fail_idx: USize = 0
+          while fail_idx < one_allocs do
+            stats.reset()
+            stats.fail_at = fail_idx
+            let oom_tag: String = "oom@" + fail_idx.string() + tag'
+            h.assert_error(
+              {() ? => ra.replace("a,b", ";" where global = true)? }, oom_tag)
+            stats.fail_at = None
+            h.assert_eq[USize](stats.allocs, stats.frees, oom_tag + " freed")
+            fail_idx = fail_idx + 1
+          end
+        else
+          alloc_ok = false
+        end
+        ra.dispose()
+      else
+        alloc_ok = false
+      end
+    end
+
+    @pcre2_compile_context_free_8(cctx)
+    @pcre2_general_context_free_8(gctx)
+    if not alloc_ok then
+      error
+    end
