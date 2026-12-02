@@ -12,9 +12,30 @@ use @pcre2_substring_copy_byname_8[I32](match_data: Pointer[_Match] tag,
 
 primitive _Match
 
+primitive _Ovector
+  """
+  Reads the match start and exclusive end offsets from a match data block's
+  offset vector.
+  """
+  fun bounds(m: Pointer[_Match] tag): (USize, USize) =>
+    try
+      let ov = Array[USize].from_cpointer(@pcre2_get_ovector_pointer_8(m), 2)
+      (ov(0)?, ov(1)?)
+    else
+      _Unreachable()
+      (0, 0)
+    end
+
 class Match
   """
   Contains match data for a combination of a regex and a subject.
+
+  Each `Match` holds PCRE2 match data allocated outside the Pony heap. When
+  you match in a loop (for example with `Regex.apply` or `Regex.matches`),
+  call `dispose()` on each `Match` after you read it. `dispose()` frees the
+  match data during the loop. Without calling `dispose()`, the match data
+  stays allocated until garbage collection runs after the current behavior
+  ends. Do not use a `Match` after you call `dispose()`.
   """
   var _match: Pointer[_Match]
   let _subject: ByteSeq
@@ -39,7 +60,7 @@ class Match
     Returns the byte offset in the subject of the first byte of the match, the
     text that `apply(0)` returns.
     """
-    _ovector(0)
+    _bounds()._1
 
   fun end_pos(): USize =>
     """
@@ -62,19 +83,13 @@ class Match
     be less than `start_pos()`. Use `apply(0)?.size()` for the length of the
     match, not the difference of the two offsets.
     """
-    _ovector(1)
+    _bounds()._2
 
-  fun _ovector(i: USize): USize =>
+  fun _bounds(): (USize, USize) =>
     """
-    Returns entry `i` of the match's offset vector. Entry 0 is the start of
-    the match and entry 1 is the byte after its end.
+    Returns the match's start offset and exclusive end offset.
     """
-    try
-      Array[USize].from_cpointer(@pcre2_get_ovector_pointer_8(_match), 2)(i)?
-    else
-      _Unreachable()
-      0
-    end
+    _Ovector.bounds(_match)
 
   fun apply[A: (ByteSeq iso & ResizableSeq[U8] iso) = String iso](
     i: U32): A^ ?
@@ -145,12 +160,17 @@ class Match
 
   fun ref dispose() =>
     """
-    Free the underlying PCRE2 data.
+    Free the underlying PCRE2 match data immediately. Calling `dispose()` more
+    than once is safe. Do not call other methods on this `Match` after you call
+    `dispose()`.
     """
     if not _match.is_null() then
       @pcre2_match_data_free_8(_match)
       _match = Pointer[_Match]
     end
+
+  fun _disposed(): Bool =>
+    _match.is_null()
 
   fun _final() =>
     """

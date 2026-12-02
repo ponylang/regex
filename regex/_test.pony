@@ -1,6 +1,23 @@
 use "pony_test"
 
 use @pcre2_config_8[I32](what: U32, where_to: Pointer[U32] tag)
+use @pcre2_general_context_create_8[Pointer[U8]](
+  private_malloc: Pointer[None] tag,
+  private_free: Pointer[None] tag,
+  memory_data: _AllocCounter ref)
+use @pcre2_general_context_free_8[None](gcontext: Pointer[U8] tag)
+use @malloc[Pointer[U8]](size: USize)
+use @free[None](ptr: Pointer[U8])
+
+class \nodoc\ _AllocCounter
+  var allocs: USize = 0
+  var frees: USize = 0
+  var fail: Bool = false
+
+  fun ref reset() =>
+    allocs = 0
+    frees = 0
+    fail = false
 
 actor \nodoc\ Main is TestList
   new create(env: Env) => PonyTest(env, this)
@@ -39,6 +56,9 @@ actor \nodoc\ Main is TestList
     test(_TestCompileOptionModeOracle)
     test(_TestCompileOptionSendable)
     test(_TestIndex)
+    test(_TestSplitDispose)
+    test(_TestSplitReuse)
+    test(_TestSplitAllocations)
 
 primitive \nodoc\ _JitAvailable
   fun apply(): Bool =>
@@ -281,12 +301,23 @@ class \nodoc\ iso _TestMatchesDisposeMatch is UnitTest
           error
         end
         let m = it.next()?
+        h.assert_false(m._disposed(), "before dispose " + j)
         got.push(m.start_pos().string() + "," +
           (m.start_pos() + m(0)?.size()).string())
         m.dispose()
+        h.assert_true(m._disposed(), "after dispose " + j)
+        m.dispose()
+        h.assert_true(m._disposed(), "after second dispose " + j)
       end
       h.assert_array_eq[String](
         ["0,0"; "1,1"; "2,2"; "2,3"; "3,3"; "4,4"], got, j)
+
+      let single = r("a\r\nb")?
+      h.assert_false(single._disposed(), "apply before dispose " + j)
+      single.dispose()
+      h.assert_true(single._disposed(), "apply after dispose " + j)
+      single.dispose()
+      h.assert_true(single._disposed(), "apply second dispose " + j)
     end
 
 class \nodoc\ iso _TestMatchesDisposeRegex is UnitTest
@@ -299,19 +330,29 @@ class \nodoc\ iso _TestMatchesDisposeRegex is UnitTest
       let r1 = Regex("a", jit)?
       _CheckJit(h, r1, jit)
       let it1 = r1.matches("aaa")
+      let p1 = it1._peek() as Match box
+      h.assert_false(p1._disposed(), "p1 before dispose " + j)
       r1.dispose()
       h.assert_false(it1.has_next(), j)
       h.assert_false(try it1.next()?; true else false end, j)
+      h.assert_true(p1._disposed(), "p1 after next " + j)
+      h.assert_true(it1._peek() is None, "it1 peek after next " + j)
 
       // Dispose in the middle of iteration.
       let r2 = Regex("a", jit)?
       _CheckJit(h, r2, jit)
       let it2 = r2.matches("aaa")
-      h.assert_eq[USize](0, it2.next()?.start_pos(), j)
+      let first = it2.next()?
+      h.assert_eq[USize](0, first.start_pos(), j)
+      first.dispose()
       h.assert_true(it2.has_next(), j)
+      let p2 = it2._peek() as Match box
+      h.assert_false(p2._disposed(), "p2 before dispose " + j)
       r2.dispose()
       h.assert_false(it2.has_next(), j)
       h.assert_false(try it2.next()?; true else false end, j)
+      h.assert_true(p2._disposed(), "p2 after next " + j)
+      h.assert_true(it2._peek() is None, "it2 peek after next " + j)
       h.assert_false(try it2.next()?; true else false end, j)
 
       // Dispose before matches. This case passes through the null check in
@@ -482,6 +523,7 @@ class \nodoc\ iso _TestMatchesInvariants is UnitTest
             end
             prev_end = match_end
             last_empty = text.size() == 0
+            m.dispose()
           end
           // Nothing matches from where the iteration stopped. After an empty
           // last match, only another empty match may be there.
@@ -605,6 +647,7 @@ class \nodoc\ iso _TestSplitBoundaries is UnitTest
       let c = Regex(",", jit)?
       _CheckJit(h, c, jit)
       h.assert_array_eq[String](Array[String], c.split("a,b", 3)?, j)
+      h.assert_array_eq[String](Array[String], c.split("a,b", 5)?, j)
       h.assert_array_eq[String](["a"; "b"; ""; "c"], c.split("a,b,,c")?, j)
       h.assert_array_eq[String](["a"; "b"], c.split("a,b,")?, j)
       h.assert_array_eq[String](["a"; "b"; ""], c.split("a,b,,")?, j)
@@ -681,6 +724,7 @@ class \nodoc\ iso _TestSplitIteratorOracle is UnitTest
               expect.push(s.substring(off.isize(), m.start_pos().isize()))
               off = m.start_pos() + text.size()
             end
+            m.dispose()
           end
           if off < s.size() then
             expect.push(s.substring(off.isize()))
@@ -1324,3 +1368,146 @@ class \nodoc\ iso _TestIndex is UnitTest
       disposed.dispose()
       h.assert_error({() ? => disposed.index("year")? }, "after dispose" + tag')
     end
+
+class \nodoc\ iso _TestSplitDispose is UnitTest
+  fun name(): String => "regex/Regex.split/dispose"
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+      let r = Regex(",", jit)?
+      _CheckJit(h, r, jit)
+      h.assert_array_eq[String](["a"; "b"], r.split("a,b")?, "before" + tag')
+      r.dispose()
+      h.assert_error({() ? => r.split("a,b")? }, "non-empty" + tag')
+      h.assert_error({() ? => r.split("")? }, "empty" + tag')
+      h.assert_error({() ? => r.split("a,b", 5)? }, "past end" + tag')
+    end
+
+class \nodoc\ iso _TestSplitReuse is UnitTest
+  fun name(): String => "regex/Regex.split/reuse"
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      // Conditional pattern depends on group 1 to verify capture state does
+      // not leak from one match into the next when match data is reused.
+      let opt = Regex(",(x)?,(?(1)y|z)", jit)?
+      _CheckJit(h, opt, jit)
+      h.assert_array_eq[String](
+        ["a"; "b"; "c"; "d"], opt.split("a,x,yb,,zc,x,yd")?, "optional" + tag')
+
+      let keep = Regex("a\\Kb", jit)?
+      _CheckJit(h, keep, jit)
+      h.assert_array_eq[String](
+        ["xa"; "ya"; "z"], keep.split("xabyabz")?, "keep" + tag')
+
+      // Distinct pieces with a trailing non-matching tail so every iteration's
+      // offsets and the final no-match exit are checked.
+      let count: USize = 100
+      let subject: String =
+        recover val
+          let buf = String(count * 4)
+          var i: USize = 0
+          while i < count do
+            if i > 0 then buf.push(',') end
+            buf.append(i.string())
+            i = i + 1
+          end
+          buf
+        end
+      let comma = Regex(",", jit)?
+      _CheckJit(h, comma, jit)
+      let parts: Array[String] val = comma.split(subject)?
+      h.assert_eq[USize](count, parts.size(), "count" + tag')
+      var idx: USize = 0
+      while idx < count do
+        h.assert_eq[String](idx.string(), parts(idx)?, "piece" + tag')
+        idx = idx + 1
+      end
+    end
+
+class \nodoc\ iso _TestSplitAllocations is UnitTest
+  """
+  Verifies via a PCRE2 custom allocator that `Regex.split` performs zero
+  allocations when `offset >= subject.size()`, allocates O(1) match data
+  blocks regardless of match count, frees every block before returning, and
+  raises an error if match data allocation fails.
+  """
+  fun name(): String => "regex/Regex.split/allocations"
+
+  fun apply(h: TestHelper) ? =>
+    let alloc_fn =
+      @{(size: USize, data: _AllocCounter ref): Pointer[U8] =>
+        if data.fail then
+          return Pointer[U8]
+        end
+        data.allocs = data.allocs + 1
+        @malloc(size)
+      }
+    let free_fn =
+      @{(ptr: Pointer[U8], data: _AllocCounter ref) =>
+        if not ptr.is_null() then
+          data.frees = data.frees + 1
+          @free(ptr)
+        end
+      }
+
+    let stats: _AllocCounter ref = _AllocCounter
+    let gctx = @pcre2_general_context_create_8(alloc_fn, free_fn, stats)
+    h.assert_false(gctx.is_null(), "general context created")
+    let cctx = @pcre2_compile_context_create_8(gctx)
+    h.assert_false(cctx.is_null(), "compile context created")
+
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+      let r = Regex._create_with_ccontext(",", jit, cctx)?
+      _CheckJit(h, r, jit)
+
+      // Empty subject and past-end offset allocate no match data.
+      stats.reset()
+      h.assert_array_eq[String](Array[String], r.split("")?, "empty" + tag')
+      h.assert_eq[USize](0, stats.allocs, "empty allocs" + tag')
+      h.assert_eq[USize](0, stats.frees, "empty frees" + tag')
+
+      stats.reset()
+      h.assert_array_eq[String](
+        Array[String], r.split("a,b", 5)?, "past end" + tag')
+      h.assert_eq[USize](0, stats.allocs, "past end allocs" + tag')
+      h.assert_eq[USize](0, stats.frees, "past end frees" + tag')
+
+      // One match vs 50 matches perform the same O(1) allocation count and
+      // free every allocation before split returns.
+      stats.reset()
+      h.assert_array_eq[String](["a"; "b"], r.split("a,b")?, "one" + tag')
+      let one_allocs = stats.allocs
+      h.assert_true(one_allocs > 0, "one allocs > 0" + tag')
+      h.assert_eq[USize](one_allocs, stats.frees, "one freed" + tag')
+
+      let fifty_tail: String = ("a," * 50) + "z"
+      stats.reset()
+      let parts_tail: Array[String] val = r.split(fifty_tail)?
+      h.assert_eq[USize](51, parts_tail.size(), "fifty tail count" + tag')
+      h.assert_eq[USize](one_allocs, stats.allocs, "fifty tail O(1)" + tag')
+      h.assert_eq[USize](stats.allocs, stats.frees, "fifty tail freed" + tag')
+
+      let fifty_end: String = "a," * 50
+      stats.reset()
+      let parts_end: Array[String] val = r.split(fifty_end)?
+      h.assert_eq[USize](50, parts_end.size(), "fifty end count" + tag')
+      h.assert_eq[USize](one_allocs, stats.allocs, "fifty end O(1)" + tag')
+      h.assert_eq[USize](stats.allocs, stats.frees, "fifty end freed" + tag')
+
+      // Allocation failure raises an error in both split and apply.
+      stats.reset()
+      stats.fail = true
+      h.assert_error({() ? => r.split("a,b")? }, "split oom" + tag')
+      h.assert_error({() ? => r("a,b")? }, "apply oom" + tag')
+      stats.fail = false
+
+      r.dispose()
+    end
+
+    @pcre2_compile_context_free_8(cctx)
+    @pcre2_general_context_free_8(gctx)
