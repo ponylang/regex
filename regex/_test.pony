@@ -6,6 +6,9 @@ use @pcre2_general_context_create_8[Pointer[U8]](
   private_free: Pointer[None] tag,
   memory_data: _AllocCounter ref)
 use @pcre2_general_context_free_8[None](gcontext: Pointer[U8] tag)
+use @pcre2_match_data_create_8[Pointer[_Match]](
+  ovecsize: U32,
+  gcontext: Pointer[U8] tag)
 use @malloc[Pointer[U8]](size: USize)
 use @free[None](ptr: Pointer[U8])
 use @pony_ctx[Pointer[None]]()
@@ -82,6 +85,7 @@ actor \nodoc\ Main is TestList
     test(_TestMatchIteratorLazyAndDisposal)
     test(_TestMatchFindNul)
     test(_TestMatchArrayU8)
+    test(_TestOvectorBounds)
     ifdef windows and x86 then
       test(_TestWindowsJit)
     end
@@ -5322,5 +5326,60 @@ class \nodoc\ iso _TestMatchArrayU8 is UnitTest
         _assert_find_arr_err(h, m_opt, "opt", "opt find" + tag')
       then
         m_opt.dispose()
+      end
+    end
+
+class \nodoc\ iso _TestOvectorBounds is UnitTest
+  fun name(): String => "regex/_Ovector.bounds"
+
+  fun _assert_bounds(
+    h: TestHelper,
+    r: Regex box,
+    m: Pointer[_Match] tag,
+    subject: String,
+    offset: USize,
+    exp_start: USize,
+    exp_end: USize,
+    msg: String)
+  =>
+    let rc = r._match_into(m, subject, offset, 0)
+    if h.assert_true(rc > 0, msg + " rc") then
+      (let s, let e) = _Ovector.bounds(m)
+      h.assert_eq[USize](exp_start, s, msg + " start")
+      h.assert_eq[USize](exp_end, e, msg + " end")
+    end
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+      let m = @pcre2_match_data_create_8(1, Pointer[U8])
+      if m.is_null() then
+        h.fail("match data alloc failed" + tag')
+        error
+      end
+
+      try
+        let r_bcd = Regex("bcd", jit)?
+        _CheckJit(h, r_bcd, jit)
+        _assert_bounds(h, r_bcd, m, "abcdef", 0, 1, 4, "first" + tag')
+        _assert_bounds(h, r_bcd, m, "xxbcdyy", 0, 2, 5, "reuse same" + tag')
+
+        let r_z = Regex("z+", jit)?
+        _CheckJit(h, r_z, jit)
+        _assert_bounds(h, r_z, m, "abzzzz", 0, 2, 6, "reuse other 1" + tag')
+        _assert_bounds(h, r_z, m, "zzzz", 0, 0, 4, "reuse other 2" + tag')
+
+        let r_empty = Regex("a*", jit)?
+        _CheckJit(h, r_empty, jit)
+        _assert_bounds(h, r_empty, m, "bbb", 0, 0, 0, "empty 0" + tag')
+        _assert_bounds(h, r_empty, m, "bbb", 3, 3, 3, "empty 3" + tag')
+
+        let r_bsk = Regex._create_allow_lookaround_bsk("(?=ab\\K)", jit)?
+        _CheckJit(h, r_bsk, jit)
+        _assert_bounds(h, r_bsk, m, "ab", 0, 2, 0, "inverted bsk" + tag')
+      else
+        error
+      then
+        @pcre2_match_data_free_8(m)
       end
     end
