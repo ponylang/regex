@@ -13,6 +13,7 @@ All notable changes to this library will be documented in this file. This projec
 - Fix JIT stack limit failures on backtracking patterns ([PR #121](https://github.com/ponylang/regex/pull/121))
 - Enable PCRE2 JIT support in Windows builds ([PR #122](https://github.com/ponylang/regex/pull/122))
 - Make global `Regex.replace` consistent across PCRE2 versions ([PR #124](https://github.com/ponylang/regex/pull/124))
+- Fix `Match` memory safety after disposal and garbage collection ([PR #123](https://github.com/ponylang/regex/pull/123))
 
 ### Added
 
