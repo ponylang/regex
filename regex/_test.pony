@@ -38,6 +38,7 @@ actor \nodoc\ Main is TestList
     test(_TestCompileOptionInvalidUtf8)
     test(_TestCompileOptionModeOracle)
     test(_TestCompileOptionSendable)
+    test(_TestIndex)
 
 primitive \nodoc\ _JitAvailable
   fun apply(): Bool =>
@@ -1269,3 +1270,57 @@ primitive \nodoc\ _Replaced
   """
   fun apply(r: Regex, subject: String, offset: USize): String =>
     try r.replace(subject, "X", offset where global = true)? else "error" end
+
+class \nodoc\ iso _TestIndex is UnitTest
+  fun name(): String => "regex/Regex.index"
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let named = Regex("(?<year>\\d+)-(?<month>\\d+)", jit)?
+      _CheckJit(h, named, jit)
+      h.assert_eq[USize](1, named.index("year")?, "year" + tag')
+      h.assert_eq[USize](2, named.index("month")?, "month" + tag')
+      let sliced = "year-month".trim(0, 4)
+      h.assert_false(sliced.is_null_terminated(), "sliced not nul" + tag')
+      h.assert_eq[USize](1, named.index(sliced)?, "trimmed" + tag')
+      h.assert_error({() ? => named.index("missing")? }, "missing" + tag')
+      h.assert_error({() ? => named.index("")? }, "empty" + tag')
+      h.assert_error({() ? => named.index("year\0")? }, "trailing nul" + tag')
+      h.assert_error(
+        {() ? => named.index("year\0extra")? }, "embedded nul" + tag')
+
+      let mixed = Regex("(\\d+)-(?<month>\\d+)-(\\d+)-(?<day>\\d+)", jit)?
+      _CheckJit(h, mixed, jit)
+      let month_idx = mixed.index("month")?
+      let day_idx = mixed.index("day")?
+      h.assert_eq[USize](2, month_idx, "mixed month" + tag')
+      h.assert_eq[USize](4, day_idx, "mixed day" + tag')
+      let m = mixed("2026-12-00-02")?
+      h.assert_eq[String]("12", m(month_idx.u32())?, "apply month" + tag')
+      h.assert_eq[String](
+        m.find("month")?, m(month_idx.u32())?, "find month" + tag')
+      h.assert_eq[String]("02", m(day_idx.u32())?, "apply day" + tag')
+      h.assert_eq[String](m.find("day")?, m(day_idx.u32())?, "find day" + tag')
+      m.dispose()
+
+      let branch_reset = Regex("(?|(?<x>a)|(?<x>b))", jit)?
+      _CheckJit(h, branch_reset, jit)
+      h.assert_eq[USize](1, branch_reset.index("x")?, "branch reset" + tag')
+
+      let unnamed = Regex("(\\d+)", jit)?
+      _CheckJit(h, unnamed, jit)
+      h.assert_error({() ? => unnamed.index("x")? }, "no named captures" + tag')
+
+      let dup = Regex("(?J)(?<x>a)(?<y>b)|(?<x>c)", jit)?
+      _CheckJit(h, dup, jit)
+      h.assert_error({() ? => dup.index("x")? }, "duplicate name" + tag')
+      h.assert_eq[USize](2, dup.index("y")?, "unique under (?J)" + tag')
+
+      let disposed = Regex("(?<year>\\d+)", jit)?
+      _CheckJit(h, disposed, jit)
+      h.assert_eq[USize](1, disposed.index("year")?, "before dispose" + tag')
+      disposed.dispose()
+      h.assert_error({() ? => disposed.index("year")? }, "after dispose" + tag')
+    end

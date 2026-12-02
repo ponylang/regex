@@ -121,7 +121,7 @@ use @pcre2_substitute_8[I32](
   replacement: Pointer[U8] tag, rlength: USize,
   out_buffer: Pointer[U8] tag,
   out_length_size: Pointer[USize])
-use @pcre2_substring_number_from_name[I32](
+use @pcre2_substring_number_from_name_8[I32](
   code: Pointer[_Pattern] tag, name: Pointer[U8] tag)
 
 primitive _Pattern
@@ -393,11 +393,16 @@ class Regex
 
   fun index(name: String box): USize ? =>
     """
-    Returns the index of a named capture. Raises an error if the named capture
-    does not exist.
+    Returns the 1-based capture index for `name`, matching `Match.apply` (where
+    `0` is the whole match) rather than 0-based `Match.groups`. Raises an error
+    if no capture has that name, if more than one capture index has that name
+    (for example under `(?J)`), or after `dispose`.
     """
-    let rc =
-      @pcre2_substring_number_from_name(_pattern, name.cstring())
+    if _pattern.is_null() or name.contains("\0") then
+      error
+    end
+
+    let rc = @pcre2_substring_number_from_name_8(_pattern, name.cstring())
 
     if rc < 0 then
       error
