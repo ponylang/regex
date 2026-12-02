@@ -60,6 +60,8 @@ actor \nodoc\ Main is TestList
     test(_TestSplitReuse)
     test(_TestSplitAllocations)
     test(_TestNeverBackslashC)
+    test(_TestNoJitVerb)
+    test(_TestInvalidUtf8AndOffset)
 
 primitive \nodoc\ _JitAvailable
   fun apply(): Bool =>
@@ -1274,21 +1276,16 @@ class \nodoc\ iso _TestCompileOptionAnchorOracle is UnitTest
             var off: USize = 0
             while off <= s.size().min(2) do
               let at: String = what + " offset " + off.string()
-              // An offset inside a character is not compared: the JIT and
-              // the interpreter treat it differently (#109), and
-              // RegexEndAnchored always uses the interpreter.
-              if _OnBoundary(s, off) then
-                h.assert_eq[String](
-                  _Found(inline, s, off), _Found(option, s, off), at)
-                h.assert_eq[String](
-                  _Replaced(inline, s, off), _Replaced(option, s, off), at)
-                h.assert_array_eq[String](
-                  _Iterate(h, MatchIterator(inline, s, off), s, at)?,
-                  _Iterate(h, MatchIterator(option, s, off), s, at)?,
-                  at)
-                h.assert_array_eq[String](
-                  inline.split(s, off)?, option.split(s, off)?, at)
-              end
+              h.assert_eq[String](
+                _Found(inline, s, off), _Found(option, s, off), at)
+              h.assert_eq[String](
+                _Replaced(inline, s, off), _Replaced(option, s, off), at)
+              h.assert_array_eq[String](
+                _Iterate(h, MatchIterator(inline, s, off), s, at)?,
+                _Iterate(h, MatchIterator(option, s, off), s, at)?,
+                at)
+              h.assert_array_eq[String](
+                inline.split(s, off)?, option.split(s, off)?, at)
               off = off + 1
             end
           end
@@ -1560,4 +1557,235 @@ class \nodoc\ iso _TestNeverBackslashC is UnitTest
       h.assert_true(quoted == "\\C", "quoted matches literal" + tag')
       h.assert_false(quoted == "é", "quoted rejects utf8" + tag')
       quoted.dispose()
+    end
+
+class \nodoc\ iso _TestNoJitVerb is UnitTest
+  """
+  Patterns that use `(*NO_JIT)` have `_jit_active()` false and match through
+  every operation and constructor when `jit` is true or false. Disposing a
+  JIT-compiled `Regex` also makes `_jit_active()` false.
+  """
+  fun name(): String => "regex/Regex/no-jit-verb"
+
+  fun apply(h: TestHelper) ? =>
+    let ctrl = Regex("a", true)?
+    _CheckJit(h, ctrl, true)
+    ctrl.dispose()
+    h.assert_false(ctrl._jit_active(), "disposed control jit active")
+
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let r = Regex("(*NO_JIT)a", jit)?
+      h.assert_false(r._jit_active(), "no-jit active" + tag')
+      h.assert_true(r == "a", "eq match" + tag')
+      h.assert_false(r == "b", "eq no match" + tag')
+      h.assert_false(r != "a", "ne match" + tag')
+      h.assert_true(r != "b", "ne no match" + tag')
+
+      let m = r("ba")?
+      h.assert_eq[String]("a", m(0)?, "apply text" + tag')
+      h.assert_eq[USize](1, m.start_pos(), "apply pos" + tag')
+      m.dispose()
+
+      h.assert_array_eq[String](
+        ["0,1"; "2,3"],
+        _Iterate(h, r.matches("aba"), "aba", "matches" + tag')?,
+        "matches" + tag')
+      h.assert_array_eq[String](
+        ["x"; "y"; "z"], r.split("xayaz")?, "split" + tag')
+      let replaced = r.replace("aba", "x" where global = true)?
+      h.assert_eq[String]("xbx", consume replaced, "replace" + tag')
+      r.dispose()
+
+      let caseless = Regex("(*NO_JIT)a", jit where options = [RegexCaseless])?
+      h.assert_false(caseless._jit_active(), "caseless jit" + tag')
+      h.assert_true(caseless == "A", "caseless match" + tag')
+      caseless.dispose()
+
+      let bsk = Regex._create_allow_lookaround_bsk("(*NO_JIT)(?=ab\\K)", jit)?
+      h.assert_false(bsk._jit_active(), "bsk jit" + tag')
+      h.assert_true(bsk == "ab", "bsk match" + tag')
+      bsk.dispose()
+    end
+
+    let cctx = @pcre2_compile_context_create_8(Pointer[U8])
+    h.assert_false(cctx.is_null(), "compile context created")
+    try
+      for jit in [true; false].values() do
+        let tag': String = " jit=" + jit.string()
+        let rc = Regex._create_with_ccontext("(*NO_JIT)a", jit, cctx)?
+        h.assert_false(rc._jit_active(), "ccontext jit" + tag')
+        h.assert_true(rc == "a", "ccontext match" + tag')
+        rc.dispose()
+      end
+    else
+      @pcre2_compile_context_free_8(cctx)
+      error
+    end
+    @pcre2_compile_context_free_8(cctx)
+
+class \nodoc\ iso _TestInvalidUtf8AndOffset is UnitTest
+  """
+  JIT and interpreter matching reject the same invalid UTF-8 subjects,
+  out-of-range offsets, and mid-character offsets. `MatchIterator` and
+  `Regex.split` match valid suffixes past an invalid prefix unless a lookbehind
+  reads an invalid byte, and complete on 10,000 matches.
+  """
+  fun name(): String => "regex/Regex/invalid-utf8-and-offset"
+
+  fun apply(h: TestHelper) ? =>
+    let bad_ff_a_bytes = recover val [as U8: 0xFF; 'a'] end
+    let bad_ff_a = String.from_array(bad_ff_a_bytes)
+    let bad_f0_bytes = recover val [as U8: 0xF0] end
+    let bad_f0 = String.from_array(bad_f0_bytes)
+    let bad_tail =
+      String.from_array(recover val [as U8: 'a'; ','; 'b'; 0xFF] end)
+    let bad_prefix =
+      String.from_array(recover val [as U8: 0xFF; 'a'; ','; 'b'; ','; 'c'] end)
+    let bad_prefix2 =
+      String.from_array(
+        recover val [as U8: 0xFF; 'x'; 'a'; ','; 'b'; ','; 'c'] end)
+    let mid_tail = String.from_array(recover val [as U8: 0xA9; 'a'] end)
+    let huge: USize = USize.max_value() / 2
+    let many: String = "a," * 10_000
+
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let ra = Regex("a", jit)?
+      _CheckJit(h, ra, jit)
+      h.assert_false(ra == bad_ff_a_bytes, "eq invalid utf8" + tag')
+      h.assert_true(ra != bad_ff_a_bytes, "ne invalid utf8" + tag')
+      h.assert_error(
+        {() ? => ra(bad_ff_a_bytes)? }, "apply invalid utf8" + tag')
+      let bad_ff_matches =
+        _Iterate(h, ra.matches(bad_ff_a), bad_ff_a, "matches bad" + tag')?
+      h.assert_eq[USize](
+        0, bad_ff_matches.size(), "matches invalid utf8" + tag')
+      h.assert_array_eq[String](
+        [bad_ff_a], ra.split(bad_ff_a)?, "split invalid utf8" + tag')
+
+      h.assert_error({() ? => ra("ab", 3)? }, "apply past end" + tag')
+      let past_matches =
+        _Iterate(h, MatchIterator(ra, "ab", 100), "ab", "iter past" + tag')?
+      h.assert_eq[USize](0, past_matches.size(), "iter past end" + tag')
+      h.assert_array_eq[String](
+        Array[String], ra.split("ab", 100)?, "split past end" + tag')
+
+      h.assert_error({() ? => ra("éa", 1)? }, "apply mid char" + tag')
+      let mid_matches =
+        _Iterate(h, MatchIterator(ra, "éa", 1), "éa", "iter mid" + tag')?
+      h.assert_eq[USize](0, mid_matches.size(), "iter mid char" + tag')
+      h.assert_array_eq[String](
+        [mid_tail], ra.split("éa", 1)?, "split mid char" + tag')
+      ra.dispose()
+
+      let rempty = Regex("", jit)?
+      _CheckJit(h, rempty, jit)
+      let at_end = rempty("ab", 2)?
+      h.assert_eq[USize](2, at_end.start_pos(), "empty apply at size" + tag')
+      at_end.dispose()
+      let empty_at_end =
+        _Iterate(h, MatchIterator(rempty, "ab", 2), "ab", "empty end" + tag')?
+      h.assert_array_eq[String](
+        ["2,2"], empty_at_end, "empty iter at size" + tag')
+      h.assert_error({() ? => rempty("ab", 3)? }, "empty apply size+1" + tag')
+      h.assert_error({() ? => rempty("ab", 100)? }, "empty apply 100" + tag')
+      let empty_past =
+        _Iterate(h, MatchIterator(rempty, "ab", 3), "ab", "empty +1" + tag')?
+      h.assert_eq[USize](0, empty_past.size(), "empty iter size+1" + tag')
+      let empty_100 =
+        _Iterate(h, MatchIterator(rempty, "ab", 100), "ab", "empty 100" + tag')?
+      h.assert_eq[USize](0, empty_100.size(), "empty iter 100" + tag')
+      rempty.dispose()
+
+      for p in ["(*UCP)\\w"; "\\X"].values() do
+        let ru = Regex(p, jit)?
+        _CheckJit(h, ru, jit)
+        let what: String = p + tag'
+        h.assert_false(ru == bad_f0_bytes, "eq f0 " + what)
+        h.assert_error({() ? => ru(bad_f0_bytes)? }, "apply f0 " + what)
+        let f0_matches =
+          _Iterate(h, ru.matches(bad_f0), bad_f0, "matches f0 " + what)?
+        h.assert_eq[USize](0, f0_matches.size(), "matches f0 " + what)
+        h.assert_array_eq[String](
+          [bad_f0], ru.split(bad_f0)?, "split f0 " + what)
+        ru.dispose()
+      end
+
+      let rlb = Regex("(?<=.)", jit)?
+      _CheckJit(h, rlb, jit)
+      h.assert_error({() ? => rlb("ab", huge)? }, "apply huge offset" + tag')
+      let huge_matches =
+        _Iterate(h, MatchIterator(rlb, "ab", huge), "ab", "iter huge" + tag')?
+      h.assert_eq[USize](0, huge_matches.size(), "iter huge offset" + tag')
+      rlb.dispose()
+
+      let comma = Regex(",", jit)?
+      _CheckJit(h, comma, jit)
+      let tail_matches =
+        _Iterate(h, comma.matches(bad_tail), bad_tail, "matches tail" + tag')?
+      h.assert_eq[USize](0, tail_matches.size(), "matches invalid tail" + tag')
+      h.assert_array_eq[String](
+        [bad_tail], comma.split(bad_tail)?, "split invalid tail" + tag')
+      h.assert_array_eq[String](
+        ["a"; "b"; "c"],
+        comma.split(bad_prefix, 1)?,
+        "split valid suffix" + tag')
+
+      // Exercises multi-match iteration at scale without wall-clock assertions.
+      let it_many = comma.matches(many)
+      var count: USize = 0
+      while it_many.has_next() do
+        let m = it_many.next()?
+        h.assert_eq[USize]((count * 2) + 1, m.start_pos(), "many pos" + tag')
+        m.dispose()
+        count = count + 1
+      end
+      h.assert_eq[USize](10_000, count, "many matches" + tag')
+      let parts: Array[String] val = comma.split(many)?
+      h.assert_eq[USize](10_000, parts.size(), "many split" + tag')
+      for part in parts.values() do
+        h.assert_eq[String]("a", part, "many piece" + tag')
+      end
+      comma.dispose()
+
+      let ralpha = Regex("[a-z]", jit)?
+      _CheckJit(h, ralpha, jit)
+      let suffix_matches =
+        _Iterate(
+          h, MatchIterator(ralpha, bad_prefix, 1), bad_prefix, "suffix" + tag')?
+      h.assert_array_eq[String](
+        ["1,2"; "3,4"; "5,6"], suffix_matches, "iter valid suffix" + tag')
+      ralpha.dispose()
+
+      let rlb_ab = Regex("(?<=.)[ab]", jit)?
+      _CheckJit(h, rlb_ab, jit)
+      h.assert_error(
+        {() ? => rlb_ab(bad_prefix, 1)? }, "lb reaches invalid apply" + tag')
+      let lb_bad_matches =
+        _Iterate(
+          h, MatchIterator(rlb_ab, bad_prefix, 1), bad_prefix, "lb bad" + tag')?
+      h.assert_eq[USize](
+        0, lb_bad_matches.size(), "lb reaches invalid iter" + tag')
+      h.assert_array_eq[String](
+        ["a,b,c"], rlb_ab.split(bad_prefix, 1)?, "lb bad split" + tag')
+      let lb_ok_matches =
+        _Iterate(
+          h,
+          MatchIterator(rlb_ab, bad_prefix2, 2),
+          bad_prefix2,
+          "lb ok" + tag')?
+      h.assert_array_eq[String](
+        ["2,3"; "4,5"], lb_ok_matches, "lb skips invalid iter" + tag')
+      rlb_ab.dispose()
+
+      let rlb_comma = Regex("(?<=.),", jit)?
+      _CheckJit(h, rlb_comma, jit)
+      h.assert_array_eq[String](
+        ["a"; "b"; "c"],
+        rlb_comma.split(bad_prefix2, 2)?,
+        "lb ok split" + tag')
+      rlb_comma.dispose()
     end

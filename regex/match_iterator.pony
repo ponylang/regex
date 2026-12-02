@@ -47,7 +47,7 @@ class MatchIterator is Iterator[Match]
     let m = (_next = None) as Match
     (let more, let offset, let options) = _step(m)
     if more then
-      _fetch(offset, options)
+      _fetch(offset, options or _PCRE2.no_utf_check())
     end
     m
 
