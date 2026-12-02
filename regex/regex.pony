@@ -89,9 +89,9 @@ use @pcre2_compile_8[Pointer[_Pattern]](
   pattern: Pointer[U8] tag, size: USize, options: U32,
   errcode: Pointer[I32] tag, offset: Pointer[USize],
   ccontext: Pointer[_CompileContext] tag)
-// Only for queries that write a 32-bit value.
+// Caller must pass a pointer matching the queried info type.
 use @pcre2_pattern_info_8[I32](
-  code: Pointer[_Pattern] tag, what: U32, where_to: Pointer[U32])
+  code: Pointer[_Pattern] tag, what: U32, where_to: Pointer[None])
 use @pcre2_compile_context_create_8[Pointer[_CompileContext]](
   gcontext: Pointer[U8])
 use @pcre2_set_compile_extra_options_8[I32](
@@ -105,10 +105,6 @@ use @pcre2_code_free_8[None](
 use @pcre2_match_data_create_from_pattern_8[Pointer[_Match]](
   code: Pointer[_Pattern] tag, gcontext: Pointer[U8])
 use @pcre2_match_8[I32](
-  code: Pointer[_Pattern] tag, subject: Pointer[U8] tag,
-  s_length: USize, offset: USize, options: U32,
-  match_data: Pointer[_Match], mcontext: Pointer[U8])
-use @pcre2_jit_match_8[I32](
   code: Pointer[_Pattern] tag, subject: Pointer[U8] tag,
   s_length: USize, offset: USize, options: U32,
   match_data: Pointer[_Match], mcontext: Pointer[U8])
@@ -130,11 +126,14 @@ primitive _CompileContext
 primitive _PCRE2
   fun utf(): U32 => 0x00080000                // PCRE2_UTF
   fun never_backslash_c(): U32 => 0x00100000  // PCRE2_NEVER_BACKSLASH_C
+  fun jit_complete(): U32 => 0x00000001       // PCRE2_JIT_COMPLETE
   fun substitute_global(): U32 => 0x00000100  // PCRE2_SUBSTITUTE_GLOBAL
   fun not_empty(): U32 => 0x00000004          // PCRE2_NOTEMPTY
   fun not_empty_atstart(): U32 => 0x00000008  // PCRE2_NOTEMPTY_ATSTART
+  fun no_utf_check(): U32 => 0x40000000       // PCRE2_NO_UTF_CHECK
   fun err_no_memory(): I32 => -48             // PCRE2_ERROR_NOMEMORY
   fun info_argoptions(): U32 => 1             // PCRE2_INFO_ARGOPTIONS
+  fun info_jitsize(): U32 => 10               // PCRE2_INFO_JITSIZE
 
   fun extra_allow_lookaround_bsk(): U32 =>
     0x00000040 // PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK
@@ -181,7 +180,6 @@ class Regex
   attempts to enable JIT matching whenever possible.
   """
   var _pattern: Pointer[_Pattern]
-  let _jit: Bool
 
   new create(
     from: ByteSeq box,
@@ -210,8 +208,9 @@ class Regex
     // PCRE2's JIT does not follow the documented (*ACCEPT) rule for
     // PCRE2_ENDANCHORED, so such a pattern always uses the interpreter.
     let end_anchored = (bits and RegexEndAnchored._bits()) != 0
-    _jit =
-      jit and (not end_anchored) and (@pcre2_jit_compile_8(_pattern, 1) == 0)
+    if jit and (not end_anchored) then
+      @pcre2_jit_compile_8(_pattern, _PCRE2.jit_complete())
+    end
 
   new _create_allow_lookaround_bsk(from: ByteSeq box, jit: Bool) ? =>
     """
@@ -237,7 +236,9 @@ class Regex
       error
     end
 
-    _jit = jit and (@pcre2_jit_compile_8(_pattern, 1) == 0)
+    if jit then
+      @pcre2_jit_compile_8(_pattern, _PCRE2.jit_complete())
+    end
 
   new _create_with_ccontext(
     from: ByteSeq box,
@@ -254,7 +255,9 @@ class Regex
       error
     end
 
-    _jit = jit and (@pcre2_jit_compile_8(_pattern, 1) == 0)
+    if jit then
+      @pcre2_jit_compile_8(_pattern, _PCRE2.jit_complete())
+    end
 
   fun matches(subject: String): MatchIterator =>
     """
@@ -404,11 +407,13 @@ class Regex
         error
       end
 
+      var opts = _PCRE2.not_empty()
       while off < subject.size() do
-        if _match_into(m, subject, off, _PCRE2.not_empty()) <= 0 then
+        if _match_into(m, subject, off, opts) <= 0 then
           out.push(subject.substring(off.isize()))
           break
         end
+        opts = _PCRE2.not_empty() or _PCRE2.no_utf_check()
         (let match_start, let match_end) = _Ovector.bounds(m)
         out.push(subject.substring(off.isize(), match_start.isize()))
         off =
@@ -456,7 +461,15 @@ class Regex
     _pattern.is_null()
 
   fun _jit_active(): Bool =>
-    _jit
+    """
+    Returns true when PCRE2 compiled JIT code for this pattern, false otherwise
+    (including after `dispose`).
+    """
+    var jit_size: USize = 0
+    if not _pattern.is_null() then
+      @pcre2_pattern_info_8(_pattern, _PCRE2.info_jitsize(), addressof jit_size)
+    end
+    jit_size > 0
 
   fun _arg_options(): U32 =>
     """
@@ -464,7 +477,10 @@ class Regex
     `dispose`.
     """
     var options: U32 = 0
-    @pcre2_pattern_info_8(_pattern, _PCRE2.info_argoptions(), addressof options)
+    if not _pattern.is_null() then
+      @pcre2_pattern_info_8(
+        _pattern, _PCRE2.info_argoptions(), addressof options)
+    end
     options
 
   fun _match_into(
@@ -478,25 +494,14 @@ class Regex
     Run the pattern against `subject` into an existing match data block.
     Requires `_pattern` and `m` to be non-null.
     """
-    if _jit then
-      @pcre2_jit_match_8(
-        _pattern,
-        subject.cpointer(),
-        subject.size(),
-        offset,
-        options,
-        m,
-        Pointer[U8])
-    else
-      @pcre2_match_8(
-        _pattern,
-        subject.cpointer(),
-        subject.size(),
-        offset,
-        options,
-        m,
-        Pointer[U8])
-    end
+    @pcre2_match_8(
+      _pattern,
+      subject.cpointer(),
+      subject.size(),
+      offset,
+      options,
+      m,
+      Pointer[U8])
 
   fun _match(subject: ByteSeq box, offset: USize, options: U32)
     : Pointer[_Match] ?
