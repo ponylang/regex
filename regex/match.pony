@@ -145,14 +145,13 @@ class Match
     exist or did not participate in the match, or if this `Match` or its
     `Regex` has been disposed.
     """
-    if _unavailable() then
+    if _unavailable() or name.contains("\0") then
       error
     end
 
+    let c_name = name.cstring()
     var len = USize(0)
-    let rc =
-      @pcre2_substring_length_byname_8(
-        _match, name.cstring(), addressof len)
+    let rc = @pcre2_substring_length_byname_8(_match, c_name, addressof len)
 
     if rc != 0 then
       error
@@ -164,7 +163,7 @@ class Match
 
     let rc2 =
       @pcre2_substring_copy_byname_8(
-        _match, name.cstring(), out.cpointer(), addressof len)
+        _match, c_name, out.cpointer(), addressof len)
     if rc2 != 0 then error end
     out.truncate(len)
     out

@@ -80,6 +80,7 @@ actor \nodoc\ Main is TestList
     test(_TestReplaceAndEmptyBuffers)
     test.property(_TestCrossMethodErrorProp)
     test(_TestMatchIteratorLazyAndDisposal)
+    test(_TestMatchFindNul)
     ifdef windows and x86 then
       test(_TestWindowsJit)
     end
@@ -5128,4 +5129,58 @@ class \nodoc\ iso _TestMatchIteratorLazyAndDisposal is UnitTest
     @pcre2_general_context_free_8(gctx)
     if not ok then
       error
+    end
+
+class \nodoc\ iso _TestMatchFindNul is UnitTest
+  fun name(): String => "regex/Match.find/nul"
+
+  fun _assert_find_error(
+    h: TestHelper,
+    m: Match box,
+    capture_name: String,
+    msg: String)
+  =>
+    h.assert_error({() ? => m.find(capture_name)? }, msg)
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let named = Regex("(?<foo>abc)", jit)?
+      _CheckJit(h, named, jit)
+      let m = _ExpectMatch(h, named("abc"), "named" + tag')?
+      try
+        h.assert_eq[String]("abc", m.find("foo")?, "exact" + tag')
+
+        let sliced = "foo-bar".trim(0, 3)
+        h.assert_false(sliced.is_null_terminated(), "sliced not nul" + tag')
+        h.assert_eq[String]("abc", m.find(sliced)?, "sliced" + tag')
+
+        let before_nul = "foo\0bar".trim(0, 3)
+        h.assert_eq[String]("abc", m.find(before_nul)?, "before nul" + tag')
+
+        let with_nul_slice = "foo\0bar".trim(0, 4)
+        h.assert_false(
+          with_nul_slice.is_null_terminated(),
+          "nul slice not null-terminated" + tag')
+        _assert_find_error(h, m, with_nul_slice, "nul slice" + tag')
+        _assert_find_error(h, m, "foo\0", "trailing nul" + tag')
+        _assert_find_error(h, m, "foo\0bar", "embedded nul" + tag')
+      then
+        m.dispose()
+      end
+
+      let dup = Regex("(?J)(?<x>a)|(?<x>b)", jit)?
+      _CheckJit(h, dup, jit)
+      for subj in ["a"; "b"].values() do
+        let dm = _ExpectMatch(h, dup(subj), "dup " + subj + tag')?
+        try
+          h.assert_eq[String](subj, dm.find("x")?, "dup exact " + subj + tag')
+          _assert_find_error(h, dm, "x\0", "dup trailing nul " + subj + tag')
+          _assert_find_error(
+            h, dm, "x\0extra", "dup embedded nul " + subj + tag')
+        then
+          dm.dispose()
+        end
+      end
     end
