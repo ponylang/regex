@@ -46,10 +46,16 @@ primitive \nodoc\ _JitAvailable
     v == 1
 
 primitive \nodoc\ _CheckJit
+  """
+  A pattern compiled with RegexEndAnchored never uses JIT.
+  """
   fun apply(h: TestHelper, r: Regex box, jit: Bool) =>
     if _JitAvailable() then
+      let end_anchored =
+        (r._arg_options() and _OptionBits(RegexEndAnchored)) != 0
+      let expected = jit and (not end_anchored)
       h.assert_eq[Bool](
-        jit, r._jit_active(), "JIT state for jit=" + jit.string())
+        expected, r._jit_active(), "JIT state for jit=" + jit.string())
     else
       h.assert_false(r._jit_active(), "JIT active but PCRE2 reports no JIT")
     end
@@ -1081,6 +1087,11 @@ class \nodoc\ iso _TestCompileOptionDocs is UnitTest
         h.assert_true(Regex(p, jit)? == "ab", p + " " + j)
         h.assert_false(Regex(p, jit, end_anchored)? == "ab", p + " " + j)
       end
+      // When (*ACCEPT) fires before the end of the subject, the match fails
+      // at that start position. PCRE2's JIT gets this wrong; see
+      // RegexEndAnchored.
+      let accept = Regex("a*?b(*ACCEPT)|a*bc", jit, end_anchored)?
+      h.assert_false(accept == "abc", j)
     end
 
 class \nodoc\ iso _TestCompileOptionValidity is UnitTest
@@ -1216,11 +1227,14 @@ class \nodoc\ iso _TestCompileOptionAnchorOracle is UnitTest
             var off: USize = 0
             while off <= s.size().min(2) do
               let at: String = what + " offset " + off.string()
-              h.assert_eq[String](
-                _Found(inline, s, off), _Found(option, s, off), at)
-              h.assert_eq[String](
-                _Replaced(inline, s, off), _Replaced(option, s, off), at)
+              // An offset inside a character is not compared: the JIT and
+              // the interpreter treat it differently (#109), and
+              // RegexEndAnchored always uses the interpreter.
               if _OnBoundary(s, off) then
+                h.assert_eq[String](
+                  _Found(inline, s, off), _Found(option, s, off), at)
+                h.assert_eq[String](
+                  _Replaced(inline, s, off), _Replaced(option, s, off), at)
                 h.assert_array_eq[String](
                   _Iterate(h, MatchIterator(inline, s, off), s, at)?,
                   _Iterate(h, MatchIterator(option, s, off), s, at)?,

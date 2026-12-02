@@ -199,13 +199,18 @@ class Regex
     pattern that compiles without options can fail to compile with them:
     `RegexCaseless` can make a long pattern too large for PCRE2 to compile.
     """
-    _pattern = _Compile(from, _CompileOptions.bits(options))
+    let bits = _CompileOptions.bits(options)
+    _pattern = _Compile(from, bits)
 
     if _pattern.is_null() then
       error
     end
 
-    _jit = jit and (@pcre2_jit_compile_8(_pattern, 1) == 0)
+    // PCRE2's JIT does not follow the documented (*ACCEPT) rule for
+    // PCRE2_ENDANCHORED, so such a pattern always uses the interpreter.
+    let end_anchored = (bits and RegexEndAnchored._bits()) != 0
+    _jit =
+      jit and (not end_anchored) and (@pcre2_jit_compile_8(_pattern, 1) == 0)
 
   new _create_allow_lookaround_bsk(from: ByteSeq box, jit: Bool) ? =>
     """

@@ -57,6 +57,11 @@ primitive RegexEndAnchored
   """
   A match must end at the end of the subject, not at the end of a line, even
   with `RegexMultiline`.
+
+  A pattern compiled with this option always uses PCRE2's interpreter, even
+  when `Regex.create` is called with `jit = true`. With this option, PCRE2's
+  JIT can give results for a pattern that uses `(*ACCEPT)` that differ from
+  the PCRE2 documentation and from the interpreter.
   """
   fun _bits(): U32 => 0x20000000 // PCRE2_ENDANCHORED
 
