@@ -29,6 +29,15 @@ actor \nodoc\ Main is TestList
     test(_TestSplitIteratorOracle)
     test(_TestNextCharBoundary)
     test(_TestCreateAllowLookaroundBsk)
+    test(_TestCompileOptionBits)
+    test(_TestCompileOptionBehavior)
+    test(_TestCompileOptionAnchors)
+    test(_TestCompileOptionAnchorOracle)
+    test(_TestCompileOptionDocs)
+    test(_TestCompileOptionValidity)
+    test(_TestCompileOptionInvalidUtf8)
+    test(_TestCompileOptionModeOracle)
+    test(_TestCompileOptionSendable)
 
 primitive \nodoc\ _JitAvailable
   fun apply(): Bool =>
@@ -37,10 +46,16 @@ primitive \nodoc\ _JitAvailable
     v == 1
 
 primitive \nodoc\ _CheckJit
+  """
+  A pattern compiled with RegexEndAnchored never uses JIT.
+  """
   fun apply(h: TestHelper, r: Regex box, jit: Bool) =>
     if _JitAvailable() then
+      let end_anchored =
+        (r._arg_options() and _OptionBits(RegexEndAnchored)) != 0
+      let expected = jit and (not end_anchored)
       h.assert_eq[Bool](
-        jit, r._jit_active(), "JIT state for jit=" + jit.string())
+        expected, r._jit_active(), "JIT state for jit=" + jit.string())
     else
       h.assert_false(r._jit_active(), "JIT active but PCRE2 reports no JIT")
     end
@@ -121,6 +136,7 @@ primitive \nodoc\ _Iterate
         error
       end
       out.push(s.string() + "," + e.string())
+      m.dispose()
     end
     let extra = try it.next()?; true else false end
     if extra then
@@ -815,3 +831,441 @@ class \nodoc\ iso _TestError is UnitTest
 
   fun apply(h: TestHelper) =>
     h.assert_error({() ? => Regex("(\\d+")? })
+
+primitive \nodoc\ _OptionBits
+  """
+  The PCRE2 bit for each option, written out here separately from the library.
+  `all()` must list every member of `RegexCompileOption`. An option missing
+  from it goes untested by every test built on `all()` or `subsets()`.
+  """
+  fun apply(option: RegexCompileOption): U32 =>
+    match \exhaustive\ option
+    | RegexCaseless => 0x00000008
+    | RegexMultiline => 0x00000400
+    | RegexDotAll => 0x00000020
+    | RegexAnchored => 0x80000000
+    | RegexEndAnchored => 0x20000000
+    end
+
+  fun all(): Array[RegexCompileOption] val =>
+    [ RegexCaseless; RegexMultiline; RegexDotAll; RegexAnchored
+      RegexEndAnchored ]
+
+  fun subsets(): Array[Array[RegexCompileOption] val] val =>
+    """
+    Every subset of `all()`, the empty one included.
+    """
+    recover val
+      let options = _OptionBits.all()
+      let out = Array[Array[RegexCompileOption] val]
+      var mask: USize = 0
+      while mask < (USize(1) << options.size()) do
+        let subset = recover iso Array[RegexCompileOption] end
+        var i: USize = 0
+        for option in options.values() do
+          if (mask and (USize(1) << i)) != 0 then
+            subset.push(option)
+          end
+          i = i + 1
+        end
+        out.push(consume subset)
+        mask = mask + 1
+      end
+      out
+    end
+
+class \nodoc\ iso _TestCompileOptionBits is UnitTest
+  """
+  Each subset of options compiles with exactly its bits and UTF, in forward
+  and reverse order, and with repeats.
+  """
+  fun name(): String => "regex/RegexCompileOption/bits"
+
+  fun apply(h: TestHelper) ? =>
+    let utf: U32 = 0x00080000
+    for subset in _OptionBits.subsets().values() do
+      var expect = utf
+      for option in subset.values() do
+        expect = expect or _OptionBits(option)
+      end
+      let reversed = recover val subset.reverse() end
+      let doubled = recover val subset.clone() .> append(subset) end
+      let runs =
+        [("plain", subset); ("reversed", reversed); ("doubled", doubled)]
+      for (run, options) in runs.values() do
+        for jit in [true; false].values() do
+          let r = Regex("a", jit, options)?
+          _CheckJit(h, r, jit)
+          let what: String =
+            "bits " + expect.string() + " " + run + ", jit=" + jit.string()
+          h.assert_eq[U32](expect, r._arg_options(), what)
+          r.dispose()
+          h.assert_eq[U32](0, r._arg_options(), what + " after dispose")
+        end
+      end
+    end
+
+class \nodoc\ iso _TestCompileOptionBehavior is UnitTest
+  """
+  Each option changes what matches, against a control without it.
+  """
+  fun name(): String => "regex/RegexCompileOption/behavior"
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let j: String = "jit=" + jit.string()
+      _CheckJit(h, Regex("abc", jit where options = [RegexCaseless])?, jit)
+      h.assert_false(Regex("abc", jit)? == "ABC", j)
+      h.assert_true(
+        Regex("abc", jit where options = [RegexCaseless])? == "ABC", j)
+
+      h.assert_false(Regex("^b", jit)? == "a\nb", j)
+      h.assert_true(
+        Regex("^b", jit where options = [RegexMultiline])? == "a\nb", j)
+
+      h.assert_false(Regex("a.b", jit)? == "a\nb", j)
+      h.assert_true(
+        Regex("a.b", jit where options = [RegexDotAll])? == "a\nb", j)
+
+      h.assert_eq[USize](1, Regex("b", jit)?("ab")?.start_pos(), j)
+      let anchored = Regex("b", jit where options = [RegexAnchored])?
+      h.assert_false(anchored == "ab", j)
+      h.assert_eq[USize](1, anchored("ab", 1)?.start_pos(), j)
+
+      h.assert_true(Regex("a", jit)? == "ab", j)
+      let end_anchored = Regex("a", jit where options = [RegexEndAnchored])?
+      h.assert_false(end_anchored == "ab", j)
+      h.assert_eq[USize](1, end_anchored("ba")?.start_pos(), j)
+    end
+
+class \nodoc\ iso _TestCompileOptionAnchors is UnitTest
+  """
+  The anchoring options apply to every search of matches, split, replace,
+  apply at an offset and a MatchIterator from an offset, and they anchor to
+  the offset where the search starts and to the end of the subject, not to
+  each line.
+  """
+  fun name(): String => "regex/RegexCompileOption/anchors"
+
+  fun apply(h: TestHelper) ? =>
+    let anchored: Array[RegexCompileOption] val = [RegexAnchored]
+    let end_anchored: Array[RegexCompileOption] val = [RegexEndAnchored]
+    let both: Array[RegexCompileOption] val = [RegexAnchored; RegexEndAnchored]
+    let start_lines: Array[RegexCompileOption] val =
+      [RegexAnchored; RegexMultiline]
+    let end_lines: Array[RegexCompileOption] val =
+      [RegexEndAnchored; RegexMultiline]
+    for jit in [true; false].values() do
+      let j: String = "jit=" + jit.string()
+      let start = Regex("a", jit, anchored)?
+      _CheckJit(h, start, jit)
+      let xxb = start.replace("aab", "x" where global = true)?
+      h.assert_eq[String]("xxb", consume xxb, j)
+      let b = Regex("b", jit, anchored)?
+      h.assert_error({() ? => b.replace("ab", "x")? }, j)
+      let ax = b.replace("ab", "x", 1)?
+      h.assert_eq[String]("ax", consume ax, j)
+      let runs = _Iterate(h, start.matches("aaba"), "aaba", j)?
+      h.assert_array_eq[String](["0,1"; "1,2"], runs, j)
+      h.assert_array_eq[String](
+        [""; "a,b"], Regex(",", jit, anchored)?.split(",a,b")?, j)
+      // With RegexAnchored, iteration stops after an empty match if no
+      // non-empty match starts at the same offset.
+      let stars =
+        _Iterate(h, Regex("a*", jit, anchored)?.matches("aab"), "aab", j)?
+      h.assert_array_eq[String](["0,2"; "2,2"], stars, j)
+      // Even with RegexAnchored, \K can leave gaps between the reported
+      // matches.
+      let gaps = Regex("a\\Kb", jit, anchored)?.matches("abab")
+      let k = _Iterate(h, gaps, "abab", j)?
+      h.assert_array_eq[String](["1,2"; "3,4"], k, j)
+      h.assert_array_eq[String](
+        ["a,b"], Regex(",", jit, end_anchored)?.split("a,b,")?, j)
+
+      let finish = Regex("a", jit, end_anchored)?
+      _CheckJit(h, finish, jit)
+      let last = _Iterate(h, finish.matches("aaa"), "aaa", j)?
+      h.assert_array_eq[String](["2,3"], last, j)
+      let aax = finish.replace("aaa", "X" where global = true)?
+      h.assert_eq[String]("aaX", consume aax, j)
+
+      let whole = Regex("\\d+", jit, both)?
+      h.assert_true(whole == "123", j)
+      h.assert_false(whole == "123abc", j)
+      h.assert_false(whole == "abc123", j)
+      h.assert_false(whole == "123\n", j)
+      h.assert_true(Regex("\\d+", jit, anchored)? == "123abc", j)
+
+      // RegexAnchored anchors at the offset where the search starts, and
+      // RegexEndAnchored at the end of the subject, not at the start or end of
+      // a line. The assert_eq and the last assert_true show that
+      // RegexMultiline is active.
+      let start_b = Regex("^b", jit, start_lines)?
+      h.assert_false(start_b == "a\nb", j)
+      h.assert_eq[USize](2, start_b("a\nb", 2)?.start_pos(), j)
+      h.assert_false(Regex("a$", jit, end_lines)? == "a\nb", j)
+      h.assert_true(Regex("^b", jit, end_lines)? == "a\nb", j)
+
+      // With RegexAnchored, a MatchIterator's first search starts at its
+      // offset.
+      let from_one = MatchIterator(Regex("b", jit, anchored)?, "abb", 1)
+      h.assert_array_eq[String](
+        ["1,2"; "2,3"], _Iterate(h, from_one, "abb", j)?, j)
+      let from_zero = MatchIterator(Regex("b", jit, anchored)?, "abb", 0)
+      h.assert_eq[USize](0, _Iterate(h, from_zero, "abb", j)?.size(), j)
+    end
+
+class \nodoc\ iso _TestCompileOptionDocs is UnitTest
+  """
+  Checks claims made in the package and option docstrings, and checks that
+  the listed patterns cannot turn off RegexAnchored or RegexEndAnchored.
+  """
+  fun name(): String => "regex/RegexCompileOption/docs"
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let j: String = "jit=" + jit.string()
+      _CheckJit(h, Regex("abc", jit where options = [RegexDotAll])?, jit)
+      // A pattern can turn off RegexCaseless, RegexMultiline and RegexDotAll.
+      // The second alternative of each pattern shows that the option is set.
+      let caseless =
+        Regex("(?-i:abc)|xyz", jit where options = [RegexCaseless])?
+      h.assert_false(caseless == "ABC", j)
+      h.assert_true(caseless == "XYZ", j)
+      let multiline =
+        Regex("(?-m:^b)|^c", jit where options = [RegexMultiline])?
+      h.assert_false(multiline == "a\nb", j)
+      h.assert_true(multiline == "a\nc", j)
+      let dotall = Regex("(?-s:a.b)|c.d", jit where options = [RegexDotAll])?
+      h.assert_false(dotall == "a\nb", j)
+      h.assert_true(dotall == "c\nd", j)
+      // A setting at the end of a pattern has no effect.
+      h.assert_false(Regex("a.b(?s)", jit)? == "a\nb", j)
+      h.assert_true(Regex("(?s)a.b", jit)? == "a\nb", j)
+      // (?i) in front of a start-of-pattern setting does not compile; the
+      // option with a pattern that starts with the same setting does.
+      h.assert_error({() ? => Regex("(?i)(*UCP)\\w+", jit)? }, j)
+      h.assert_true(
+        Regex("(*UCP)abc", jit where options = [RegexCaseless])? == "ABC", j)
+      // (*UCP) can go in front of a pattern that starts with a setting.
+      h.assert_true(Regex("(*UCP)(*CRLF)\\w$", jit)? == "é", j)
+      // $ and \Z accept a newline at the end; \z does not.
+      h.assert_true(Regex("abc$", jit)? == "abc\n", j)
+      h.assert_true(Regex("\\Aabc\\Z", jit)? == "abc\n", j)
+      h.assert_false(Regex("abc\\z", jit)? == "abc\n", j)
+      // Caseless folds one character at a time, by Unicode rules.
+      let strasse = Regex("straße", jit where options = [RegexCaseless])?
+      h.assert_false(strasse == "STRASSE", j)
+      h.assert_true(strasse == "STRAßE", j)
+      h.assert_true(Regex("é", jit where options = [RegexCaseless])? == "É", j)
+      let ascii_options: Array[RegexCompileOption] val =
+        [RegexCaseless; RegexAnchored; RegexEndAnchored]
+      let ascii = Regex("[a-z]+", jit, ascii_options)?
+      h.assert_true(ascii == "\u212A", j)
+      h.assert_true(ascii == "\u017F", j)
+      let whole: Array[RegexCompileOption] val =
+        [RegexAnchored; RegexEndAnchored]
+      let both_cases = Regex("[A-Za-z]+", jit, whole)?
+      h.assert_false(both_cases == "\u212A", j)
+      h.assert_true(both_cases == "Kelvin", j)
+      // RegexMultiline does not change \A, \Z or \z.
+      let starts =
+        Regex("\\Ab|a\\Z|a\\z", jit where options = [RegexMultiline])?
+      h.assert_false(starts == "a\nb", j)
+      h.assert_true(
+        Regex("^b", jit where options = [RegexMultiline])? == "a\nb", j)
+      // These patterns cannot turn off RegexAnchored or RegexEndAnchored. Each
+      // control shows that the pattern matches without the option.
+      let anchored: Array[RegexCompileOption] val = [RegexAnchored]
+      let end_anchored: Array[RegexCompileOption] val = [RegexEndAnchored]
+      for p in ["\\Ka"; "(?<=b)a"; "(*NO_START_OPT)a"; "x|a"].values() do
+        h.assert_true(Regex(p, jit)? == "ba", p + " " + j)
+        h.assert_false(Regex(p, jit, anchored)? == "ba", p + " " + j)
+      end
+      for p in ["a(*ACCEPT)b"; "a(?=b)"; "a\\K(?=b)"; "a|ab(*COMMIT)x"].values()
+      do
+        h.assert_true(Regex(p, jit)? == "ab", p + " " + j)
+        h.assert_false(Regex(p, jit, end_anchored)? == "ab", p + " " + j)
+      end
+      // When (*ACCEPT) fires before the end of the subject, the match fails
+      // at that start position. PCRE2's JIT gets this wrong; see
+      // RegexEndAnchored.
+      let accept = Regex("a*?b(*ACCEPT)|a*bc", jit, end_anchored)?
+      h.assert_false(accept == "abc", j)
+    end
+
+class \nodoc\ iso _TestCompileOptionValidity is UnitTest
+  """
+  For these patterns, the options do not change whether the pattern compiles.
+  """
+  fun name(): String => "regex/RegexCompileOption/validity"
+
+  fun apply(h: TestHelper) =>
+    let patterns =
+      [ "a"; ""; "^$"; "a|b"; "(a)(b)?"; "(?<n>a)\\k<n>"; "a#("; "( #)"
+        "[a-z]+"; "\\d{2,3}"; "x*?"; "(?i)abc"; "(?-m)^a$"; "(?s:.)"
+        "(*UCP)\\w"; "(*CRLF)a$"; "\\G\\s*"; "a\\Kb"; "(?=a)"; "(?<=a)b"
+        "(?!a)"; "a++"; "(?>a+)"; "\\Qa.b\\E"; "\\x{e9}"; "\\p{L}"; "\\X"
+        "\\R"; "\\bword\\b"; "(a|ab)(c|bcd)(d*)"; "(*COMMIT)a|b"; "(*F)|b"
+        "\\z"; "\\Z"; "\\A"; "a{,3}"; "[[:alpha:]]"; "(?|(a)|(b))"
+        "(?(1)a|b)"; "é+" ]
+    for pattern in patterns.values() do
+      for jit in [true; false].values() do
+        let plain = try Regex(pattern, jit)?; true else false end
+        for options in _OptionBits.subsets().values() do
+          let what: String =
+            pattern + " bits " + _CompileOptions.bits(options).string() +
+            " jit=" + jit.string()
+          let compiled = try Regex(pattern, jit, options)? end
+          match compiled
+          | let r: Regex => _CheckJit(h, r, jit)
+          end
+          h.assert_eq[Bool](plain, compiled isnt None, what)
+        end
+      end
+    end
+
+class \nodoc\ iso _TestCompileOptionInvalidUtf8 is UnitTest
+  """
+  A pattern that is not valid UTF-8 raises an error with every set of options.
+  """
+  fun name(): String => "regex/RegexCompileOption/invalid-utf8"
+
+  fun apply(h: TestHelper) =>
+    let pattern = recover val [as U8: 'a'; 0xFF] end
+    h.assert_true(try Regex("a\u00FF")?; true else false end)
+    for options in _OptionBits.subsets().values() do
+      let bits: String = _CompileOptions.bits(options).string()
+      h.assert_error({() ? => Regex(pattern, true, options)? }, bits)
+    end
+
+class \nodoc\ iso _TestCompileOptionModeOracle is UnitTest
+  """
+  `RegexCaseless`, `RegexMultiline` and `RegexDotAll` give the same matches as
+  `(?i)`, `(?m)` and `(?s)` at the start of the pattern.
+  """
+  fun name(): String => "regex/RegexCompileOption/mode-oracle"
+
+  fun apply(h: TestHelper) ? =>
+    let patterns =
+      [ "a"; "A"; "^a"; "a$"; "a.b"; "é"; "k"; "[a-z]+"; "^"; "$"; "."; "\\w" ]
+    let subjects =
+      _Subjects(["a"; "A"; "b"; "\n"; "é"; "É"; "K"; "\u212A"], 3)
+    let modes: Array[(String, RegexCompileOption)] val =
+      [("(?i)", RegexCaseless); ("(?m)", RegexMultiline); ("(?s)", RegexDotAll)]
+    for p in patterns.values() do
+      for jit in [true; false].values() do
+        for (setting, mode) in modes.values() do
+          let options: Array[RegexCompileOption] val = [mode]
+          let option = Regex(p, jit, options)?
+          let inline = Regex(setting + p, jit)?
+          _CheckJit(h, option, jit)
+          for s in subjects.values() do
+            let what: String =
+              setting + " " + p + " / " + s + " jit=" + jit.string()
+            h.assert_array_eq[String](
+              _Iterate(h, inline.matches(s), s, what)?,
+              _Iterate(h, option.matches(s), s, what)?,
+              what)
+          end
+        end
+      end
+    end
+
+class \nodoc\ iso _TestCompileOptionSendable is UnitTest
+  """
+  A new `Regex` can be stored as `val` without options, as `iso` without
+  options, and as `val` with options. This test fails to compile if a default
+  argument is not sendable.
+  """
+  fun name(): String => "regex/RegexCompileOption/sendable"
+
+  fun apply(h: TestHelper) ? =>
+    let plain: Regex val = Regex("a")?
+    let no_jit: Regex iso = Regex("a", false)?
+    let caseless: Regex val = Regex("a" where options = [RegexCaseless])?
+    h.assert_true(plain == "a")
+    h.assert_true((consume no_jit) == "a")
+    h.assert_true(caseless == "A")
+
+class \nodoc\ iso _TestCompileOptionAnchorOracle is UnitTest
+  """
+  `RegexAnchored` gives the same results as `\G(?:...)` around the pattern,
+  `RegexEndAnchored` the same as `(?:...)\z` around it, and both together the
+  same as `\G(?:...)\z`, for `matches`, `split`, a `MatchIterator` from an
+  offset, `apply` at an offset and a global `replace` at an offset.
+  """
+  fun name(): String => "regex/RegexCompileOption/anchor-oracle"
+
+  fun apply(h: TestHelper) ? =>
+    let patterns =
+      [ "a*"; "x?"; ","; "a\\Kb"; "a\\K"; "é\\K."; "(?=a)"; "b|ab"; "x*|ab"
+        "a\\Ka"; "\\R"; "."; "a+?"; "(?<=a)b*" ]
+    let subjects = _Subjects(["a"; "b"; ","; "\n"; "é"], 3)
+    let anchored: Array[RegexCompileOption] val = [RegexAnchored]
+    let end_anchored: Array[RegexCompileOption] val = [RegexEndAnchored]
+    let both: Array[RegexCompileOption] val = [RegexAnchored; RegexEndAnchored]
+    for p in patterns.values() do
+      for jit in [true; false].values() do
+        let cases =
+          [ ("anchored", Regex(p, jit, anchored)?
+              , Regex("\\G(?:" + p + ")", jit)?)
+            ("end-anchored", Regex(p, jit, end_anchored)?
+              , Regex("(?:" + p + ")\\z", jit)?)
+            ("both", Regex(p, jit, both)?
+              , Regex("\\G(?:" + p + ")\\z", jit)?) ]
+        for (name', option, inline) in cases.values() do
+          _CheckJit(h, option, jit)
+          for s in subjects.values() do
+            let what: String =
+              name' + " " + p + " / " + s + " jit=" + jit.string()
+            h.assert_array_eq[String](
+              _Iterate(h, inline.matches(s), s, what)?,
+              _Iterate(h, option.matches(s), s, what)?,
+              what)
+            h.assert_array_eq[String](inline.split(s)?, option.split(s)?, what)
+            var off: USize = 0
+            while off <= s.size().min(2) do
+              let at: String = what + " offset " + off.string()
+              // An offset inside a character is not compared: the JIT and
+              // the interpreter treat it differently (#109), and
+              // RegexEndAnchored always uses the interpreter.
+              if _OnBoundary(s, off) then
+                h.assert_eq[String](
+                  _Found(inline, s, off), _Found(option, s, off), at)
+                h.assert_eq[String](
+                  _Replaced(inline, s, off), _Replaced(option, s, off), at)
+                h.assert_array_eq[String](
+                  _Iterate(h, MatchIterator(inline, s, off), s, at)?,
+                  _Iterate(h, MatchIterator(option, s, off), s, at)?,
+                  at)
+                h.assert_array_eq[String](
+                  inline.split(s, off)?, option.split(s, off)?, at)
+              end
+              off = off + 1
+            end
+          end
+        end
+      end
+    end
+
+primitive \nodoc\ _Found
+  """
+  The positions of the match at `offset` as "start,end", or "none".
+  """
+  fun apply(r: Regex, subject: String, offset: USize): String =>
+    try
+      let m = r(subject, offset)?
+      let found = m.start_pos().string() + "," + m.end_pos_exclusive().string()
+      m.dispose()
+      found
+    else
+      "none"
+    end
+
+primitive \nodoc\ _Replaced
+  """
+  The result of a global replace with "X" from `offset`, or "error".
+  """
+  fun apply(r: Regex, subject: String, offset: USize): String =>
+    try r.replace(subject, "X", offset where global = true)? else "error" end
