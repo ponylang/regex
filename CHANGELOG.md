@@ -17,6 +17,7 @@ All notable changes to this library will be documented in this file. This projec
 
 ### Changed
 
+- Reject `\C` in regular expression patterns ([PR #119](https://github.com/ponylang/regex/pull/119))
 
 ## [2.0.0] - 2026-10-14
 
