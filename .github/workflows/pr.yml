@@ -28,6 +28,33 @@ jobs:
       - name: Test
         run: make test config=debug
 
+  vs-older-pcre2:
+    name: Test against PCRE2 ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/ponylang/shared-docker-ci-standard-builder-with-pcre:release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Minimum supported version in README.md.
+          - version: "10.35"
+            sha256: "8fdcef8c8f4cd735169dd0225fd010487970c1bcadd49e9b90e26c7250a33dc9"
+          # Ubuntu 22.04 LTS.
+          - version: "10.39"
+            sha256: "0781bd2536ef5279b1943471fdcdbd9961a2845e1d2c9ad849b9bd98ba1a9bd4"
+          # Ubuntu 24.04 LTS / Debian 12.
+          - version: "10.42"
+            sha256: "c33b418e3b936ee3153de2c61cc638e7e4fe3156022a5c77d0711bcbb9d64f1f"
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - name: Build PCRE2 ${{ matrix.version }} and run tests
+        env:
+          PCRE2_VERSION: ${{ matrix.version }}
+          PCRE2_SHA256: ${{ matrix.sha256 }}
+        run: .ci-scripts/test-pcre2-version.sh "$PCRE2_VERSION" "$PCRE2_SHA256"
+
   vs-ponyc-release-windows:
     name: Test against recent ponyc release on Windows
     runs-on: windows-2025-vs2026
