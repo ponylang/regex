@@ -7,6 +7,7 @@ All notable changes to this library will be documented in this file. This projec
 ### Fixed
 
 - Fix `matches` on empty matches, and match positions for patterns that use `\K` ([PR #100](https://github.com/ponylang/regex/pull/100))
+- Fix `Regex.index` failing to link ([PR #117](https://github.com/ponylang/regex/pull/117))
 
 ### Added
 
