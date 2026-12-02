@@ -81,6 +81,7 @@ actor \nodoc\ Main is TestList
     test.property(_TestCrossMethodErrorProp)
     test(_TestMatchIteratorLazyAndDisposal)
     test(_TestMatchFindNul)
+    test(_TestMatchArrayU8)
     ifdef windows and x86 then
       test(_TestWindowsJit)
     end
@@ -5182,5 +5183,144 @@ class \nodoc\ iso _TestMatchFindNul is UnitTest
         then
           dm.dispose()
         end
+      end
+    end
+
+class \nodoc\ iso _TestMatchArrayU8 is UnitTest
+  fun name(): String => "regex/Match/array-u8"
+
+  fun _assert_apply_arr_err(
+    h: TestHelper,
+    m: Match box,
+    idx: U32,
+    msg: String)
+  =>
+    h.assert_error({() ? => m.apply[Array[U8] iso](idx)? }, msg)
+
+  fun _assert_find_arr_err(
+    h: TestHelper,
+    m: Match box,
+    capture_name: String,
+    msg: String)
+  =>
+    h.assert_error({() ? => m.find[Array[U8] iso](capture_name)? }, msg)
+
+  fun apply(h: TestHelper) ? =>
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let r_word = Regex("(?<word>hello)", jit)?
+      _CheckJit(h, r_word, jit)
+      let m_word = _ExpectMatch(h, r_word("hello"), "word" + tag')?
+      try
+        let a0: Array[U8] val = m_word.apply[Array[U8] iso](0)?
+        let a1: Array[U8] val = m_word.apply[Array[U8] iso](1)?
+        let af: Array[U8] val = m_word.find[Array[U8] iso]("word")?
+        h.assert_array_eq[U8]("hello".array(), a0, "apply(0)" + tag')
+        h.assert_array_eq[U8]("hello".array(), a1, "apply(1)" + tag')
+        h.assert_array_eq[U8]("hello".array(), af, "find(word)" + tag')
+        h.assert_eq[String]("hello", m_word(0)?, "str apply(0)" + tag')
+        h.assert_eq[String]("hello", m_word.find("word")?, "str find" + tag')
+      then
+        m_word.dispose()
+      end
+
+      let subj_arr: Array[U8] val = "xxhelloyy".array()
+      let m_subj = _ExpectMatch(h, r_word(subj_arr), "arr subj" + tag')?
+      try
+        let a1: Array[U8] val = m_subj.apply[Array[U8] iso](1)?
+        let af: Array[U8] val = m_subj.find[Array[U8] iso]("word")?
+        h.assert_array_eq[U8]("hello".array(), a1, "arr subj apply" + tag')
+        h.assert_array_eq[U8]("hello".array(), af, "arr subj find" + tag')
+      then
+        m_subj.dispose()
+      end
+
+      let r_empty = Regex("(?<empty>a*)", jit)?
+      _CheckJit(h, r_empty, jit)
+      let m_empty = _ExpectMatch(h, r_empty(""), "empty" + tag')?
+      try
+        let a0: Array[U8] val = m_empty.apply[Array[U8] iso](0)?
+        let a1: Array[U8] val = m_empty.apply[Array[U8] iso](1)?
+        let af: Array[U8] val = m_empty.find[Array[U8] iso]("empty")?
+        h.assert_eq[USize](0, a0.size(), "empty apply(0)" + tag')
+        h.assert_eq[USize](0, a1.size(), "empty apply(1)" + tag')
+        h.assert_eq[USize](0, af.size(), "empty find" + tag')
+        h.assert_eq[String]("", m_empty(1)?, "empty str apply" + tag')
+        h.assert_eq[String]("", m_empty.find("empty")?, "empty str find" + tag')
+      then
+        m_empty.dispose()
+      end
+
+      let r_bin = Regex("(?<nul>a\\0b)-(?<utf8>\u00E9\u2603)", jit)?
+      _CheckJit(h, r_bin, jit)
+      let bin_subj: String = "a\0b-\u00E9\u2603"
+      let m_bin = _ExpectMatch(h, r_bin(bin_subj), "bin" + tag')?
+      try
+        let a_nul: Array[U8] val = m_bin.apply[Array[U8] iso](1)?
+        let f_nul: Array[U8] val = m_bin.find[Array[U8] iso]("nul")?
+        let s_apply_nul: String = m_bin(1)?
+        let s_nul: String = m_bin.find("nul")?
+        h.assert_array_eq[U8]("a\0b".array(), a_nul, "nul apply" + tag')
+        h.assert_array_eq[U8]("a\0b".array(), f_nul, "nul find" + tag')
+        h.assert_eq[String]("a\0b", s_apply_nul, "nul str apply" + tag')
+        h.assert_true(
+          s_apply_nul.is_null_terminated(), "nul str apply term" + tag')
+        h.assert_eq[String]("a\0b", s_nul, "nul str find" + tag')
+        h.assert_true(s_nul.is_null_terminated(), "nul str find term" + tag')
+
+        let a_u8: Array[U8] val = m_bin.apply[Array[U8] iso](2)?
+        let f_u8: Array[U8] val = m_bin.find[Array[U8] iso]("utf8")?
+        h.assert_array_eq[U8]("\u00E9\u2603".array(), a_u8, "utf8 apply" + tag')
+        h.assert_array_eq[U8]("\u00E9\u2603".array(), f_u8, "utf8 find" + tag')
+      then
+        m_bin.dispose()
+      end
+
+      // 31+NUL fits in 32 bytes; 32+NUL spills to 64; 100 exceeds both.
+      let r_long = Regex("(?<long>x+)", jit)?
+      _CheckJit(h, r_long, jit)
+      for n in [USize(31); USize(32); USize(100)].values() do
+        let payload: String = "x" * n
+        let m_long = _ExpectMatch(h, r_long(payload), "long" + tag')?
+        try
+          let al: Array[U8] val = m_long.apply[Array[U8] iso](1)?
+          let fl: Array[U8] val = m_long.find[Array[U8] iso]("long")?
+          let sl_apply: String = m_long(1)?
+          let sl_find: String = m_long.find("long")?
+          h.assert_array_eq[U8](
+            payload.array(), al, "long apply " + n.string() + tag')
+          h.assert_array_eq[U8](
+            payload.array(), fl, "long find " + n.string() + tag')
+          h.assert_eq[String](
+            payload, sl_apply, "long str apply " + n.string() + tag')
+          h.assert_true(
+            sl_apply.is_null_terminated(),
+            "long str apply term " + n.string() + tag')
+          h.assert_eq[String](
+            payload, sl_find, "long str find " + n.string() + tag')
+          h.assert_true(
+            sl_find.is_null_terminated(),
+            "long str find term " + n.string() + tag')
+          if n == 31 then
+            let grown: Array[U8] ref = m_long.apply[Array[U8] iso](1)?
+            grown.push('!')
+            grown.push('?')
+            let exp: String = payload + "!?"
+            h.assert_array_eq[U8](exp.array(), grown, "grown 31->33" + tag')
+          end
+        then
+          m_long.dispose()
+        end
+      end
+
+      let r_opt = Regex("(?<opt>z)?hello", jit)?
+      _CheckJit(h, r_opt, jit)
+      let m_opt = _ExpectMatch(h, r_opt("hello"), "opt" + tag')?
+      try
+        _assert_apply_arr_err(h, m_opt, 1, "opt apply" + tag')
+        _assert_find_arr_err(h, m_opt, "opt", "opt find" + tag')
+      then
+        m_opt.dispose()
       end
     end
