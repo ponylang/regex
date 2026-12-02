@@ -13,27 +13,63 @@ actor Main
     try
       let r = Regex("\\d+")?
 
-      if r == "1234" then
-        env.out.print("1234 is a series of numbers")
+      match \exhaustive\ r.has_match("1234")
+      | true => env.out.print("1234 is a series of numbers")
+      | false => None
+      | let _: RegexMatchError => env.out.print("match error")
       end
 
-      if r != "Not a number" then
-        env.out.print("'Not a number' is not a series of numbers")
+      match \exhaustive\ r.has_match("Not a number")
+      | false => env.out.print("'Not a number' is not a series of numbers")
+      | true => None
+      | let _: RegexMatchError => env.out.print("match error")
       end
 
-      let matched = r("There are 02 numbers in here.")?
-      env.out.print(matched(0)? + " was matched")
-      env.out.print("The match started at " + matched.start_pos().string())
-      env.out.print("The match ended at " + matched.end_pos().string())
+      match \exhaustive\ r("There are 02 numbers in here.")
+      | let matched: Match =>
+        try
+          env.out.print(matched(0)? + " was matched")
+          env.out.print("The match started at " + matched.start_pos().string())
+          env.out.print("The match ended at " + matched.end_pos().string())
+        end
+        matched.dispose()
+      | RegexNoMatch => None
+      | let _: RegexMatchError => env.out.print("match error")
+      end
     end
 
     try
       let r = Regex("(\\d+)?\\.(\\d+)?")?
-      let matched = r("123.456")?
-      env.out.print(matched(0)? + " was matched")
-      env.out.print("The first match was " + matched(1)?)
-      env.out.print("The second match was " + matched(2)?)
+      match \exhaustive\ r("123.456")
+      | let matched: Match =>
+        try
+          env.out.print(matched(0)? + " was matched")
+          env.out.print("The first match was " + matched(1)?)
+          env.out.print("The second match was " + matched(2)?)
+        end
+        matched.dispose()
+      | RegexNoMatch => None
+      | let _: RegexMatchError => env.out.print("match error")
+      end
     end
+```
+
+## Error handling
+
+`Regex.has_match`, `Regex.apply`, `Regex.split`, `Regex.replace`, and
+`Regex.index` return union types that separate normal outcomes from errors
+(`RegexMatchError`, `RegexReplaceError`, `RegexIndexError`). `Regex.matches`
+returns a `MatchIterator` that yields `(Match | RegexMatchError)`. Always match
+these union values with `match \exhaustive\` so errors are handled explicitly
+rather than silently falling through as `None`:
+
+```pony
+match \exhaustive\ r.replace(subject, replacement)
+| let out: String => env.out.print(out)
+| RegexNoMatch => env.out.print("no match")
+| RegexInvalidReplacement => env.out.print("invalid replacement")
+| let _: RegexMatchError => env.out.print("match error")
+end
 ```
 
 ## Pattern options
@@ -124,7 +160,7 @@ use @pcre2_match_data_create_from_pattern_8[Pointer[_Match]](
 use @pcre2_match_8[I32](
   code: Pointer[_Pattern] tag, subject: Pointer[U8] tag,
   s_length: USize, offset: USize, options: U32,
-  match_data: Pointer[_Match], mcontext: Pointer[U8])
+  match_data: Pointer[_Match] tag, mcontext: Pointer[U8])
 use @pcre2_match_data_free_8[None](
   data: Pointer[_Match] tag)
 use @pcre2_substitute_8[I32](
@@ -136,6 +172,8 @@ use @pcre2_substitute_8[I32](
   out_length_size: Pointer[USize])
 use @pcre2_substring_number_from_name_8[I32](
   code: Pointer[_Pattern] tag, name: Pointer[U8] tag)
+use @memcpy[Pointer[U8]](
+  dst: Pointer[U8] tag, src: Pointer[U8] tag, n: USize)
 
 primitive _Pattern
 primitive _CompileContext
@@ -149,9 +187,26 @@ primitive _PCRE2
   fun no_jit(): U32 => 0x00002000             // PCRE2_NO_JIT
   fun no_utf_check(): U32 => 0x40000000       // PCRE2_NO_UTF_CHECK
   fun err_nomatch(): I32 => -1                // PCRE2_ERROR_NOMATCH
+  fun err_utf8_err1(): I32 => -3              // PCRE2_ERROR_UTF8_ERR1
+  fun err_utf8_err21(): I32 => -23            // PCRE2_ERROR_UTF8_ERR21
+  fun err_badoffset(): I32 => -33             // PCRE2_ERROR_BADOFFSET
+  fun err_badreplacement(): I32 => -35        // PCRE2_ERROR_BADREPLACEMENT
+  fun err_badutfoffset(): I32 => -36          // PCRE2_ERROR_BADUTFOFFSET
   fun err_jit_stacklimit(): I32 => -46        // PCRE2_ERROR_JIT_STACKLIMIT
+  fun err_matchlimit(): I32 => -47            // PCRE2_ERROR_MATCHLIMIT
   fun err_no_memory(): I32 => -48             // PCRE2_ERROR_NOMEMORY
-  fun unset(): USize => USize.max_value()     // PCRE2_UNSET
+  fun err_nosubstring(): I32 => -49           // PCRE2_ERROR_NOSUBSTRING
+  fun err_nouniquesubstring(): I32 => -50     // PCRE2_ERROR_NOUNIQUESUBSTRING
+  fun err_depthlimit(): I32 => -53            // PCRE2_ERROR_DEPTHLIMIT
+  fun err_unavailable(): I32 => -54           // PCRE2_ERROR_UNAVAILABLE
+  fun err_unset(): I32 => -55                 // PCRE2_ERROR_UNSET
+  fun err_badrepescape(): I32 => -57          // PCRE2_ERROR_BADREPESCAPE
+  fun err_repmissingbrace(): I32 => -58       // PCRE2_ERROR_REPMISSINGBRACE
+  fun err_badsubstitution(): I32 => -59       // PCRE2_ERROR_BADSUBSTITUTION
+  fun err_toomanyreplace(): I32 => -61        // PCRE2_ERROR_TOOMANYREPLACE
+  fun err_heaplimit(): I32 => -63             // PCRE2_ERROR_HEAPLIMIT
+  fun err_replacecase(): I32 => -69           // PCRE2_ERROR_REPLACECASE
+  fun err_toolargereplace(): I32 => -70       // PCRE2_ERROR_TOOLARGEREPLACE
   fun info_argoptions(): U32 => 1             // PCRE2_INFO_ARGOPTIONS
   fun info_jitsize(): U32 => 10               // PCRE2_INFO_JITSIZE
 
@@ -167,6 +222,71 @@ primitive _PCRE2
   fun extra_allow_lookaround_bsk(): U32 =>
     0x00000040 // PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK
 
+primitive _NonNullPtr
+  fun apply(seq: ByteSeq box): Pointer[U8] tag =>
+    """
+    Returns a non-null C pointer for `seq`. PCRE2 10.35–10.39 rejects
+    `(NULL, 0)` with `PCRE2_ERROR_NULL`, whereas Pony's empty `Array[U8]` and
+    `Array`-backed empty `String` have a null `cpointer()`.
+    """
+    let p = seq.cpointer()
+    if p.is_null() then "".cpointer() else p end
+
+primitive _AppendBytes
+  fun apply[A: (ResizableSeq[U8] iso & ByteSeq iso)](
+    out: A,
+    src: Pointer[U8] tag,
+    len: USize)
+    : (A^ | RegexEngineError)
+  =>
+    if len == 0 then
+      return consume out
+    end
+    iftype A <: String iso then
+      recover
+        let s: String ref = consume out
+        let cur = s.size()
+        (let next_len, let ov) = cur.addc(len)
+        if ov or (next_len > (USize.max_value() - 2)) then
+          return RegexEngineError
+        end
+        s.reserve(next_len)
+        s.truncate(cur)
+        if s.space() < next_len then return RegexEngineError end
+        @memcpy(s.cpointer(cur), src, len)
+        s.truncate(next_len)
+        s
+      end
+    elseif A <: Array[U8] iso then
+      recover
+        let a: Array[U8] ref = consume out
+        let cur = a.size()
+        (let next_len, let ov) = cur.addc(len)
+        if ov then return RegexEngineError end
+        a.reserve(next_len)
+        if a.space() < next_len then return RegexEngineError end
+        @memcpy(a.cpointer(cur), src, len)
+        a.undefined(next_len)
+        a
+      end
+    else
+      // Unreachable: ponyc rejects _Unreachable() in this iftype else branch.
+      RegexEngineError
+    end
+
+  fun pair[A: (ResizableSeq[U8] iso & ByteSeq iso)](
+    out: A,
+    src1: Pointer[U8] tag,
+    len1: USize,
+    src2: Pointer[U8] tag,
+    len2: USize)
+    : (A^ | RegexEngineError)
+  =>
+    match \exhaustive\ apply[A](consume out, src1, len1)
+    | let mid: A => apply[A](consume mid, src2, len2)
+    | let e: RegexEngineError => e
+    end
+
 primitive _Compile
   fun apply(
     from: ByteSeq box,
@@ -181,7 +301,7 @@ primitive _Compile
     var err: I32 = 0
     var erroffset: USize = 0
     @pcre2_compile_8(
-      from.cpointer(),
+      _NonNullPtr(from),
       from.size(),
       _PCRE2.utf() or _PCRE2.never_backslash_c() or compile_options,
       addressof err,
@@ -235,22 +355,24 @@ primitive _NextMatchStep
 primitive _PCRE2Match
   fun match_into(
     pattern: Pointer[_Pattern] tag,
-    m: Pointer[_Match],
-    subject: ByteSeq box,
+    m: Pointer[_Match] tag,
+    subj_ptr: Pointer[U8] tag,
+    subj_size: USize,
     offset: USize,
     options: U32)
     : (I32, U32)
   =>
     """
-    Run `pattern` against `subject` into `m`, retrying without JIT if matching
-    hits the JIT stack limit. Returns the PCRE2 result code and the match
-    options actually used. Requires `pattern` and `m` to be non-null.
+    Run `pattern` against `(subj_ptr, subj_size)` into `m`, retrying without
+    JIT if matching hits the JIT stack limit. Returns the PCRE2 result code and
+    the match options actually used. Requires `pattern`, `m`, and `subj_ptr` to
+    be non-null.
     """
     let rc =
       @pcre2_match_8(
         pattern,
-        subject.cpointer(),
-        subject.size(),
+        subj_ptr,
+        subj_size,
         offset,
         options,
         m,
@@ -260,8 +382,8 @@ primitive _PCRE2Match
       let rc2 =
         @pcre2_match_8(
           pattern,
-          subject.cpointer(),
-          subject.size(),
+          subj_ptr,
+          subj_size,
           offset,
           fallback,
           m,
@@ -273,19 +395,21 @@ primitive _PCRE2Match
 
   fun expand_replacement(
     pattern: Pointer[_Pattern] tag,
-    m: Pointer[_Match],
-    subject: ByteSeq box,
+    m: Pointer[_Match] tag,
+    subj_ptr: Pointer[U8] tag,
+    subj_size: USize,
     offset: USize,
     match_opts: U32,
     val_ptr: Pointer[U8] tag,
     val_size: USize,
     rep_buf: String ref)
-    : Bool
+    : I32
   =>
     """
     Expand a replacement string for an existing match in `m` into `rep_buf`.
-    Returns true on success with `rep_buf` holding the expanded bytes, or false
-    on error. Requires `match_opts` to equal the options used to produce `m`.
+    Returns the PCRE2 result code (`> 0` on success with `rep_buf` holding the
+    expanded bytes, `<= 0` on error). Requires `match_opts` to equal the
+    options used to produce `m`.
     """
     let sub_opts =
       match_opts or
@@ -299,8 +423,8 @@ primitive _PCRE2Match
     var rc =
       @pcre2_substitute_8(
         pattern,
-        subject.cpointer(),
-        subject.size(),
+        subj_ptr,
+        subj_size,
         offset,
         sub_opts,
         m,
@@ -312,16 +436,19 @@ primitive _PCRE2Match
 
     if (rc == _PCRE2.err_no_memory()) and
       (rep_len > cap) and
-      (rep_len != _PCRE2.unset())
+      (rep_len <= (USize.max_value() - 2))
     then
       rep_buf.reserve(rep_len)
       rep_buf.truncate(0)
+      if rep_buf.space() < rep_len then
+        return _PCRE2.err_no_memory()
+      end
       rep_len = rep_buf.space()
       rc =
         @pcre2_substitute_8(
           pattern,
-          subject.cpointer(),
-          subject.size(),
+          subj_ptr,
+          subj_size,
           offset,
           sub_opts,
           m,
@@ -332,12 +459,11 @@ primitive _PCRE2Match
           addressof rep_len)
     end
 
-    if rc <= 0 then
-      return false
+    if rc > 0 then
+      rep_buf.truncate(rep_len)
     end
 
-    rep_buf.truncate(rep_len)
-    true
+    rc
 
 class Regex
   """
@@ -424,10 +550,15 @@ class Regex
       @pcre2_jit_compile_8(_pattern, _PCRE2.jit_complete())
     end
 
-  fun matches(subject: String): MatchIterator =>
+  fun matches(subject: ByteSeq, offset: USize = 0): MatchIterator =>
     """
-    Creates a match iterator from the regular expression that will iterate
-    over the supplied subject returning matches.
+    Creates a lazy match iterator over `subject`, starting the first search at
+    `offset`. No search runs until `has_next()` or `next()` is called.
+
+    The iterator yields each `Match` or a `RegexMatchError` if matching fails,
+    then ends. Match each item with `match \exhaustive\` so errors are not
+    ignored. `itertools.Iter` combinators also receive `RegexMatchError` values
+    from this iterator.
 
     The iterator returns empty matches too. After an empty match, the next
     match cannot be another empty match at the same offset. The matches are
@@ -437,199 +568,270 @@ class Regex
     that the iterator makes. Each search after the first starts where the
     previous match ended.
 
+    PCRE2 validates UTF-8 from `offset` to the end of `subject`, plus any
+    preceding characters reached by lookbehind assertions, on the first search,
+    and skips UTF-8 re-validation on later matches. Use `matches` instead of
+    calling `apply` in a loop when finding many matches in a long subject.
+
     When you iterate over many matches, call `dispose()` on each `Match` after
     you read it. `dispose()` frees the PCRE2 match data during the loop.
     Without calling `dispose()`, the match data stays allocated until garbage
-    collection runs after the current behavior ends. `MatchIterator` prefetches
-    one `Match` ahead, so use `Regex.apply` when you need only the first match.
+    collection runs after the current behavior ends.
     """
-    MatchIterator(this, subject)
+    MatchIterator._create(this, subject, offset)
 
-  fun eq(subject: ByteSeq box): Bool =>
+  fun has_match(subject: ByteSeq box, offset: USize = 0)
+    : (Bool | RegexMatchError)
+  =>
     """
-    Return true on a successful match, false otherwise. The search starts at
-    the start of the subject.
+    Search `subject` starting at `offset` and return `true` if the pattern
+    matches, `false` if it does not match, or a `RegexMatchError` if matching
+    fails.
+
+    Always match the result with `match \exhaustive\`: a non-exhaustive `match`
+    silently evaluates to `None` on errors. Do not write
+    `if r.has_match(s) is true then`, which treats every `RegexMatchError` as
+    `false`.
+
+    PCRE2 validates UTF-8 from `offset` to the end of `subject`, plus any
+    preceding characters reached by lookbehind assertions, on each call. When
+    searching for multiple matches in a long subject, use `matches` or `split`
+    to avoid re-validating the remaining tail on every step.
     """
-    try
-      let m = _match(subject, 0, 0)?
-      @pcre2_match_data_free_8(m)
-      true
-    else
-      false
+    if _pattern.is_null() then
+      return RegexDisposed
     end
 
-  fun ne(subject: ByteSeq box): Bool =>
-    """
-    Return false on a successful match, true otherwise. The search starts at
-    the start of the subject.
-    """
-    not eq(subject)
+    let m = @pcre2_match_data_create_from_pattern_8(_pattern, Pointer[U8])
+    if m.is_null() then
+      return RegexEngineError
+    end
 
-  fun apply(subject: ByteSeq, offset: USize = 0): Match^ ? =>
+    let rc = _match_into(m, subject, offset, 0)
+    @pcre2_match_data_free_8(m)
+    if rc > 0 then
+      true
+    elseif rc == _PCRE2.err_nomatch() then
+      false
+    else
+      _ClassifyMatchError(rc)
+    end
+
+  fun apply(subject: ByteSeq, offset: USize = 0)
+    : (Match | RegexNoMatch | RegexMatchError)
+  =>
     """
-    Match the supplied string, starting at the given offset. Returns a Match
-    object that can give precise match details. Raises an error if there is no
-    match.
+    Match `subject` starting at `offset`. Returns a `Match` on success,
+    `RegexNoMatch` if no match exists, or a `RegexMatchError` if matching
+    fails.
+
+    Always match the result with `match \exhaustive\` so errors are handled
+    explicitly.
+
+    PCRE2 validates UTF-8 from `offset` to the end of `subject`, plus any
+    preceding characters reached by lookbehind assertions, on each call. When
+    finding multiple matches in a long subject, use `matches` instead of
+    calling `apply` in a loop.
 
     When you match in a loop, call `dispose()` on each `Match` after you read
     it. `dispose()` frees the PCRE2 match data during the loop. Without calling
     `dispose()`, the match data stays allocated until garbage collection runs
     after the current behavior ends.
     """
-    let m = _match(subject, offset, U32(0))?
-    Match._create(this, subject, m)
+    _match_or_error(subject, offset, 0)
 
   fun replace[A: (ResizableSeq[U8] iso & ByteSeq iso) = String iso](
-    subject: ByteSeq,
+    subject: ByteSeq box,
     value: ByteSeq box,
     offset: USize = 0,
     global: Bool = false)
-    : A^ ?
+    : (A^ | RegexNoMatch | RegexReplaceError)
   =>
     """
-    Perform a match on the subject, starting at the given offset, and create
-    a new string using the value as a replacement for what was matched. Raise
-    an error if there is no match.
+    Match `subject` starting at `offset` and build a new sequence with `value`
+    expanded as the replacement. Returns the replaced sequence on success,
+    `RegexNoMatch` if no match exists, or a `RegexReplaceError` on failure.
+
+    Always match the result inline with `match \exhaustive\ r.replace(...)` (or
+    `match \exhaustive\ consume res` if bound to a local variable), because the
+    returned `A^` is `iso^`; the success arm can bind the result as `val`,
+    `ref`, or `iso`.
+
+    `value` is validated and expanded only when a match occurs: if there is no
+    match, `replace` returns `RegexNoMatch` without validating `value`. When a
+    match occurs, `replace` returns `RegexInvalidReplacement` if `value`
+    contains invalid UTF-8, invalid `$` substitution syntax, or an invalid or
+    unset capture reference.
+
+    PCRE2 validates subject UTF-8 from `offset` to the end of `subject`, plus
+    any preceding characters reached by lookbehind assertions.
 
     The `RegexAnchored` and `RegexEndAnchored` options apply to the search,
     and to each search of a global replace. In a global replace, after an empty
     match the next search starts at the same offset and cannot match an empty
     string there. After a non-empty match, the next search starts where the
-    previous match ended.
+    previous match ended. The result is undefined for a pattern that uses `\K`
+    inside a lookaround, and `replace` returns `RegexEngineError` if PCRE2
+    reports inverted or backwards match bounds.
     """
     if _pattern.is_null() then
-      error
+      return RegexDisposed
     end
 
-    if global then
-      return _replace_global[A](subject, value, offset)?
+    let m = @pcre2_match_data_create_from_pattern_8(_pattern, Pointer[U8])
+    if m.is_null() then
+      return RegexEngineError
     end
 
-    var opt = U32(0)
-    var len = subject.size().max(64)
-    let out = recover A(len) end
-    len = out.space()
-    var rc = I32(0)
+    let res = _replace_with[A](m, subject, value, offset, global)
+    @pcre2_match_data_free_8(m)
+    consume res
 
-    while true do
-      rc =
-        @pcre2_substitute_8(
-          _pattern,
-          subject.cpointer(),
-          subject.size(),
-          offset,
-          opt,
-          Pointer[_Match],
-          Pointer[U8],
-          value.cpointer(),
-          value.size(),
-          out.cpointer(),
-          addressof len)
-
-      if (rc == _PCRE2.err_jit_stacklimit()) and
-        ((opt and _PCRE2.no_jit()) == 0)
-      then
-        opt = opt or _PCRE2.no_jit()
-        // pcre2_substitute_8 overwrites len on error; restore buffer capacity.
-        len = out.space()
-      elseif rc == _PCRE2.err_no_memory() then
-        len = out.space() * 2
-        out.reserve(len)
-        len = out.space()
-      else
-        break
-      end
-    end
-
-    if rc <= 0 then
-      error
-    end
-
-    out.truncate(len)
-    out
-
-  fun _replace_global[A: (ResizableSeq[U8] iso & ByteSeq iso) = String iso](
-    subject: ByteSeq,
+  fun _replace_with[A: (ResizableSeq[U8] iso & ByteSeq iso)](
+    m: Pointer[_Match] tag,
+    subject: ByteSeq box,
     value: ByteSeq box,
-    offset: USize)
-    : A^ ?
+    offset: USize,
+    global: Bool)
+    : (A^ | RegexNoMatch | RegexReplaceError)
   =>
-    let pattern: Pointer[_Pattern] tag = _pattern
-    let val_ptr = value.cpointer()
-    let val_size = value.size()
-
-    recover
-      let m = @pcre2_match_data_create_from_pattern_8(pattern, Pointer[U8])
-      if m.is_null() then
-        error
-      end
-
-      let out = A(subject.size().max(64))
-      let rep_buf = String((val_size + 1).max(64))
-      var copy_from: USize = 0
-      var attempt_off = offset
-      var match_opts = U32(0)
-      var matched = false
-      var failed = false
-
-      while true do
-        (let rc, let used_opts) =
-          _PCRE2Match.match_into(pattern, m, subject, attempt_off, match_opts)
-        if rc == _PCRE2.err_nomatch() then
-          break
-        elseif rc <= 0 then
-          failed = true
-          break
-        end
-
-        (let match_start, let match_end) = _Ovector.bounds(m)
-        if (match_start < copy_from) or (match_start > match_end) then
-          failed = true
-          break
-        end
-
-        let expanded =
-          _PCRE2Match.expand_replacement(
-            pattern,
-            m,
-            subject,
-            attempt_off,
-            used_opts,
-            val_ptr,
-            val_size,
-            rep_buf)
-        if not expanded then
-          failed = true
-          break
-        end
-
-        matched = true
-        out.append(subject, copy_from, match_start - copy_from)
-        out.append(rep_buf)
-        copy_from = match_end
-
-        (let more, let next_off, let next_opts) =
-          _NextMatchStep(subject, attempt_off, match_start, match_end)
-        if not more then
-          break
-        end
-        attempt_off = next_off
-        match_opts = next_opts or _PCRE2.no_utf_check()
-      end
-
-      @pcre2_match_data_free_8(m)
-      if failed or (not matched) then
-        error
-      end
-
-      out.append(subject, copy_from, subject.size() - copy_from)
-      out
+    // Match before expanding even when not global, so replace returns
+    // RegexInvalidUtf8 for invalid subject UTF-8 and RegexInvalidReplacement
+    // for invalid replacement UTF-8.
+    let subj_ptr = _NonNullPtr(subject)
+    let subj_size = subject.size()
+    (let rc1, let used_opts1) =
+      _PCRE2Match.match_into(_pattern, m, subj_ptr, subj_size, offset, 0)
+    if rc1 == _PCRE2.err_nomatch() then
+      return RegexNoMatch
+    elseif rc1 <= 0 then
+      return _ClassifyMatchError(rc1)
     end
 
-  fun split(subject: String, offset: USize = 0): Array[String] iso^ ? =>
+    (let match_start, let match_end) = _Ovector.bounds(m)
+    if (match_start < offset) or (match_start > match_end) or
+      (match_end > subj_size)
+    then
+      return RegexEngineError
+    end
+
+    let val_ptr = _NonNullPtr(value)
+    let val_size = value.size()
+    let rep_buf = String((val_size + 1).max(63))
+    let expand_rc1 =
+      _PCRE2Match.expand_replacement(
+        _pattern,
+        m,
+        subj_ptr,
+        subj_size,
+        offset,
+        used_opts1,
+        val_ptr,
+        val_size,
+        rep_buf)
+    if expand_rc1 <= 0 then
+      return _ClassifyReplaceError(expand_rc1)
+    end
+
+    let base = subj_size - (match_end - match_start)
+    (let est_len, let est_ov) = base.addc(rep_buf.size())
+    let single_cap = if est_ov then base else est_len end
+    let init_cap =
+      if global then single_cap.max(subj_size).max(63) else single_cap end
+
+    var out: A = recover A(init_cap) end
+    out =
+      match \exhaustive\ _AppendBytes.pair[A](
+        consume out,
+        subj_ptr,
+        match_start,
+        rep_buf.cpointer(),
+        rep_buf.size())
+      | let next_out: A => consume next_out
+      | let e: RegexEngineError => return e
+      end
+
+    if not global then
+      return _AppendBytes[A](
+        consume out, subj_ptr.offset(match_end), subj_size - match_end)
+    end
+
+    var copy_from = match_end
+    (var more, var attempt_off, var match_opts) =
+      _NextMatchStep(subject, offset, match_start, match_end)
+
+    while more do
+      (let rc, let used_opts) =
+        _PCRE2Match.match_into(
+          _pattern,
+          m,
+          subj_ptr,
+          subj_size,
+          attempt_off,
+          match_opts or _PCRE2.no_utf_check())
+      if rc == _PCRE2.err_nomatch() then
+        break
+      elseif rc <= 0 then
+        return _ClassifyMatchError(rc)
+      end
+
+      (let ms, let me) = _Ovector.bounds(m)
+      if (ms < copy_from) or (ms > me) or (me > subj_size) then
+        return RegexEngineError
+      end
+
+      let expand_rc =
+        _PCRE2Match.expand_replacement(
+          _pattern,
+          m,
+          subj_ptr,
+          subj_size,
+          attempt_off,
+          used_opts,
+          val_ptr,
+          val_size,
+          rep_buf)
+      if expand_rc <= 0 then
+        return _ClassifyReplaceError(expand_rc)
+      end
+
+      out =
+        match \exhaustive\ _AppendBytes.pair[A](
+          consume out,
+          subj_ptr.offset(copy_from),
+          ms - copy_from,
+          rep_buf.cpointer(),
+          rep_buf.size())
+        | let next_out: A => consume next_out
+        | let e: RegexEngineError => return e
+        end
+      copy_from = me
+
+      (more, attempt_off, match_opts) =
+        _NextMatchStep(subject, attempt_off, ms, me)
+    end
+
+    _AppendBytes[A](
+      consume out, subj_ptr.offset(copy_from), subj_size - copy_from)
+
+  fun split(subject: String box, offset: USize = 0)
+    : (Array[String] iso^ | RegexMatchError)
+  =>
     """
-    Split subject by non-empty occurrences of this pattern, returning a list
-    of the substrings.
+    Split `subject` starting at `offset` by non-empty occurrences of this
+    pattern. Returns the substrings on success or a `RegexMatchError` on
+    failure.
+
+    Always match the result inline with `match \exhaustive\ r.split(...)` (or
+    `match \exhaustive\ consume res` if bound to a local variable), because the
+    returned array is `iso^`; the success arm can bind `Array[String]` as
+    `val`, `ref`, or `iso`.
+
+    When `offset == subject.size()`, `split` returns an empty array without
+    running a match or validating UTF-8 in `subject` (including bytes before
+    `offset`). When `offset < subject.size()`, PCRE2 validates UTF-8 from
+    `offset` to the end of `subject`, plus any preceding characters reached by
+    lookbehind assertions.
 
     Each piece ends where a match starts. For a pattern that uses `\K`, that
     is the start of the reported match. An empty match is not used to split,
@@ -642,63 +844,86 @@ class Regex
     after the first starts where the previous match ended.
     """
     if _pattern.is_null() then
-      error
+      return RegexDisposed
     end
 
+    let subj_size = subject.size()
+    if offset > subj_size then
+      return RegexInvalidOffset
+    end
+
+    if offset == subj_size then
+      return recover Array[String] end
+    end
+
+    let m = @pcre2_match_data_create_from_pattern_8(_pattern, Pointer[U8])
+    if m.is_null() then
+      return RegexEngineError
+    end
+
+    let subj_ptr = _NonNullPtr(subject)
     let out = recover Array[String] end
     var off = offset
-
-    if off < subject.size() then
-      let m = @pcre2_match_data_create_from_pattern_8(_pattern, Pointer[U8])
-      if m.is_null() then
-        error
+    var opts = _PCRE2.not_empty()
+    while off < subj_size do
+      let rc =
+        _PCRE2Match.match_into(_pattern, m, subj_ptr, subj_size, off, opts)._1
+      if rc == _PCRE2.err_nomatch() then
+        out.push(subject.substring(off.isize()))
+        break
+      elseif rc <= 0 then
+        @pcre2_match_data_free_8(m)
+        return _ClassifyMatchError(rc)
       end
-
-      var opts = _PCRE2.not_empty()
-      while off < subject.size() do
-        if _match_into(m, subject, off, opts) <= 0 then
-          out.push(subject.substring(off.isize()))
-          break
+      opts = _PCRE2.not_empty() or _PCRE2.no_utf_check()
+      (let match_start, let match_end) = _Ovector.bounds(m)
+      out.push(subject.substring(off.isize(), match_start.isize()))
+      off =
+        if match_end > off then
+          match_end
+        else
+          _NextCharBoundary(subject, off)
         end
-        opts = _PCRE2.not_empty() or _PCRE2.no_utf_check()
-        (let match_start, let match_end) = _Ovector.bounds(m)
-        out.push(subject.substring(off.isize(), match_start.isize()))
-        off =
-          if match_end > off then
-            match_end
-          else
-            _NextCharBoundary(subject, off)
-          end
-      end
-
-      @pcre2_match_data_free_8(m)
     end
 
+    @pcre2_match_data_free_8(m)
     out
 
-  fun index(name: String box): USize ? =>
+  fun index(name: String box): (USize | RegexIndexError) =>
     """
     Returns the 1-based capture index for `name`, matching `Match.apply` (where
-    `0` is the whole match) rather than 0-based `Match.groups`. Raises an error
-    if no capture has that name, if more than one capture index has that name
-    (for example under `(?J)`), or after `dispose`.
+    `0` is the whole match) rather than 0-based `Match.groups`. On failure,
+    returns a `RegexIndexError`: `RegexDisposed` after `dispose()`,
+    `RegexCaptureNotFound` if no capture has that name, or
+    `RegexDuplicateCaptureName` if more than one capture index has that name
+    (for example under `(?J)`).
+
+    Always match the result with `match \exhaustive\` so errors are handled
+    explicitly.
     """
-    if _pattern.is_null() or name.contains("\0") then
-      error
+    if _pattern.is_null() then
+      return RegexDisposed
+    end
+
+    if name.contains("\0") then
+      return RegexCaptureNotFound
     end
 
     let rc = @pcre2_substring_number_from_name_8(_pattern, name.cstring())
-
-    if rc < 0 then
-      error
+    if rc >= 0 then
+      rc.usize()
+    else
+      _ClassifyIndexError(rc)
     end
-
-    rc.usize()
 
   fun ref dispose() =>
     """
-    Free the underlying PCRE2 data. After `dispose()`, existing `Match` objects
-    from this `Regex` keep their `size()`, `start_pos()`, `end_pos()`, and
+    Free the underlying PCRE2 data. After `dispose()`, calls to `has_match`,
+    `apply`, `split`, `replace`, and `index` return `RegexDisposed`. Active
+    `MatchIterator` instances, and iterators returned by later calls to
+    `matches`, yield `RegexDisposed` and end, unless `has_next()` has already
+    recorded another `RegexMatchError`. Existing `Match` objects from this
+    `Regex` keep their `size()`, `start_pos()`, `end_pos()`, and
     `end_pos_exclusive()` values, raise an error from `apply` and `find`, and
     return an empty array from `groups()`.
     """
@@ -734,7 +959,7 @@ class Regex
     options
 
   fun _match_into(
-    m: Pointer[_Match],
+    m: Pointer[_Match] tag,
     subject: ByteSeq box,
     offset: USize,
     options: U32)
@@ -744,29 +969,34 @@ class Regex
     Run the pattern against `subject` into an existing match data block.
     Requires `_pattern` and `m` to be non-null.
     """
-    _PCRE2Match.match_into(_pattern, m, subject, offset, options)._1
+    _PCRE2Match.match_into(
+      _pattern, m, _NonNullPtr(subject), subject.size(), offset, options)._1
 
-  fun _match(subject: ByteSeq box, offset: USize, options: U32)
-    : Pointer[_Match] ?
+  fun _match_or_error(
+    subject: ByteSeq,
+    offset: USize,
+    options: U32)
+    : (Match | RegexNoMatch | RegexMatchError)
   =>
-    """
-    Match the subject and keep the capture results. Raises an error if there
-    is no match.
-    """
     if _pattern.is_null() then
-      error
+      return RegexDisposed
     end
 
     let m = @pcre2_match_data_create_from_pattern_8(_pattern, Pointer[U8])
     if m.is_null() then
-      error
+      return RegexEngineError
     end
 
-    if _match_into(m, subject, offset, options) <= 0 then
+    let rc = _match_into(m, subject, offset, options)
+    if rc > 0 then
+      Match._create(this, subject, m)
+    elseif rc == _PCRE2.err_nomatch() then
       @pcre2_match_data_free_8(m)
-      error
+      RegexNoMatch
+    else
+      @pcre2_match_data_free_8(m)
+      _ClassifyMatchError(rc)
     end
-    m
 
   fun _final() =>
     """

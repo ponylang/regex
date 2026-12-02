@@ -12,12 +12,14 @@ use @pony_ctx[Pointer[None]]()
 use @pony_triggergc[None](ctx: Pointer[None])
 
 class \nodoc\ _AllocCounter
+  var attempts: USize = 0
   var allocs: USize = 0
   var frees: USize = 0
   var fail: Bool = false
   var fail_at: (USize | None) = None
 
   fun ref reset() =>
+    attempts = 0
     allocs = 0
     frees = 0
     fail = false
@@ -30,7 +32,7 @@ actor \nodoc\ Main is TestList
   fun tag tests(test: PonyTest) =>
     test(_TestApply)
     test(_TestGroups)
-    test(_TestEq)
+    test(_TestHasMatch)
     test(_TestMatchIterator)
     test(_TestMatchIteratorEmpty)
     test(_TestSplit)
@@ -73,6 +75,11 @@ actor \nodoc\ Main is TestList
     test.property(_TestRegexEscapeUtf8ValidityProp)
     test(_TestMatchDispose)
     test(_TestMatchKeepsRegexAlive)
+    test(_TestErrorClassifiers)
+    test(_TestMatchErrors)
+    test(_TestReplaceAndEmptyBuffers)
+    test.property(_TestCrossMethodErrorProp)
+    test(_TestMatchIteratorLazyAndDisposal)
     ifdef windows and x86 then
       test(_TestWindowsJit)
     end
@@ -117,10 +124,132 @@ primitive \nodoc\ _ValidUtf8
       false
     end
 
+primitive \nodoc\ _ExpectBool
+  fun apply(
+    h: (TestHelper | PropertyHelper),
+    res: (Bool | RegexMatchError),
+    msg: String = "")
+    : Bool ?
+  =>
+    match \exhaustive\ res
+    | let b: Bool => b
+    | let err: RegexMatchError =>
+      h.fail("unexpected " + _ErrorTag(err) + ": " + msg)
+      error
+    end
+
+primitive \nodoc\ _ExpectMatch
+  fun apply(
+    h: TestHelper,
+    res: (Match | RegexNoMatch | RegexMatchError),
+    msg: String = "")
+    : Match ?
+  =>
+    match \exhaustive\ res
+    | let m: Match => m
+    | RegexNoMatch =>
+      h.fail("unexpected RegexNoMatch: " + msg)
+      error
+    | let err: RegexMatchError =>
+      h.fail("unexpected " + _ErrorTag(err) + ": " + msg)
+      error
+    end
+
+primitive \nodoc\ _ExpectIterMatch
+  fun apply(h: TestHelper, res: (Match | RegexMatchError), msg: String = "")
+    : Match ?
+  =>
+    match \exhaustive\ res
+    | let m: Match => m
+    | let err: RegexMatchError =>
+      h.fail("unexpected iterator " + _ErrorTag(err) + ": " + msg)
+      error
+    end
+
+primitive \nodoc\ _ExpectSplit
+  fun apply(
+    h: TestHelper,
+    res: (Array[String] iso | RegexMatchError),
+    msg: String = "")
+    : Array[String] iso^ ?
+  =>
+    match \exhaustive\ consume res
+    | let a: Array[String] iso => consume a
+    | let err: RegexMatchError =>
+      h.fail("unexpected split " + _ErrorTag(err) + ": " + msg)
+      error
+    end
+
+primitive \nodoc\ _ExpectReplace
+  fun apply(
+    h: TestHelper,
+    res: (String iso | RegexNoMatch | RegexReplaceError),
+    msg: String = "")
+    : String iso^ ?
+  =>
+    match \exhaustive\ consume res
+    | let s: String iso => consume s
+    | RegexNoMatch =>
+      h.fail("unexpected replace RegexNoMatch: " + msg)
+      error
+    | let err: RegexReplaceError =>
+      h.fail("unexpected replace " + _ErrorTag(err) + ": " + msg)
+      error
+    end
+
+primitive \nodoc\ _ExpectReplaceBytes
+  fun apply(
+    h: TestHelper,
+    res: (Array[U8] iso | RegexNoMatch | RegexReplaceError),
+    msg: String = "")
+    : Array[U8] iso^ ?
+  =>
+    match \exhaustive\ consume res
+    | let a: Array[U8] iso => consume a
+    | RegexNoMatch =>
+      h.fail("unexpected replace RegexNoMatch: " + msg)
+      error
+    | let err: RegexReplaceError =>
+      h.fail("unexpected replace " + _ErrorTag(err) + ": " + msg)
+      error
+    end
+
+primitive \nodoc\ _ExpectIndex
+  fun apply(
+    h: TestHelper,
+    res: (USize | RegexIndexError),
+    msg: String = "")
+    : USize ?
+  =>
+    match \exhaustive\ res
+    | let i: USize => i
+    | let err: RegexIndexError =>
+      let tag' =
+        match \exhaustive\ err
+        | RegexDisposed => "disposed"
+        | RegexCaptureNotFound => "capture-not-found"
+        | RegexDuplicateCaptureName => "duplicate-capture-name"
+        end
+      h.fail("unexpected " + tag' + ": " + msg)
+      error
+    end
+
+primitive \nodoc\ _AssertIterErr
+  fun apply(
+    h: TestHelper,
+    it: MatchIterator,
+    expected: RegexMatchError,
+    msg: String)
+    ?
+  =>
+    h.assert_true(it.has_next(), msg + " has_next")
+    h.assert_true(it.next()? is expected, msg + " err")
+    h.assert_false(it.has_next(), msg + " done")
+
 primitive \nodoc\ _CheckAttempt
   """
-  Fails the test unless the iterator's latest attempt started at or before
-  the end of the subject, on a character boundary.
+  Fails the test unless the iterator's latest attempt and any pending next
+  attempt start at or before the end of the subject, on a character boundary.
   """
   fun apply(
     h: TestHelper,
@@ -131,17 +260,25 @@ primitive \nodoc\ _CheckAttempt
   =>
     let a = it._attempt()
     if not ((a <= subject.size()) and _OnBoundary(subject, a)) then
-      h.fail(what + ": next attempt at bad offset " + a.string())
+      h.fail(what + ": attempt at bad offset " + a.string())
       error
+    end
+    if it._is_pending() then
+      let n = it._next_attempt()
+      if not ((n <= subject.size()) and _OnBoundary(subject, n)) then
+        h.fail(what + ": next attempt at bad offset " + n.string())
+        error
+      end
     end
 
 primitive \nodoc\ _Iterate
   """
   Drains `it` and returns each match as "start,end". Fails the test when
-  has_next and next disagree, when the count exceeds 2 * size + 2 (at most two
-  matches start at each offset), when the next attempt starts past the end of
-  the subject or inside a character, or when `end_pos_exclusive()` differs
-  from the start plus the size of the matched text.
+  has_next and next disagree, when an error is yielded, when the count exceeds
+  2 * size + 2 (at most two matches start at each offset), when the next
+  attempt starts past the end of the subject or inside a character, or when
+  `end_pos_exclusive()` differs from the start plus the size of the matched
+  text.
   """
   fun apply(
     h: TestHelper,
@@ -157,13 +294,14 @@ primitive \nodoc\ _Iterate
         h.fail(what + ": more than " + cap.string() + " matches")
         error
       end
-      let m =
+      let item =
         try
           it.next()?
         else
           h.fail(what + ": has_next was true but next errored")
           error
         end
+      let m = _ExpectIterMatch(h, item, what)?
       _CheckAttempt(h, it, subject, what)?
       let s = m.start_pos()
       let e = s + m(0)?.size()
@@ -196,7 +334,7 @@ primitive \nodoc\ _AssertMatches
       let what: String = pattern + " / " + subject + " jit=" + jit.string()
       let r = Regex(pattern, jit)?
       _CheckJit(h, r, jit)
-      let got = _Iterate(h, MatchIterator(r, subject, offset), subject, what)?
+      let got = _Iterate(h, r.matches(subject, offset), subject, what)?
       h.assert_array_eq[String](expect, got, what)
     end
 
@@ -271,7 +409,9 @@ class \nodoc\ iso _TestMatchesHasNext is UnitTest
       let it = r.matches("ab")
       for expect in [as USize: 0; 1; 2].values() do
         h.assert_true(it.has_next(), j)
-        h.assert_eq[USize](expect, it.next()?.start_pos(), j)
+        let m = _ExpectIterMatch(h, it.next()?, j)?
+        h.assert_eq[USize](expect, m.start_pos(), j)
+        m.dispose()
       end
       h.assert_false(it.has_next(), j)
       h.assert_false(try it.next()?; true else false end, j)
@@ -294,9 +434,11 @@ class \nodoc\ iso _TestMatchesHasNext is UnitTest
           h.fail("next-only loop did not stop")
           error
         end
-        let m = try it2.next()? else break end
+        let item = try it2.next()? else break end
+        let m = _ExpectIterMatch(h, item, j)?
         got.push(m.start_pos().string() + "," +
           (m.start_pos() + m(0)?.size()).string())
+        m.dispose()
       end
       h.assert_array_eq[String](
         ["0,0"; "1,1"; "2,2"; "2,3"; "3,3"; "4,4"], got, j)
@@ -317,7 +459,7 @@ class \nodoc\ iso _TestMatchesDisposeMatch is UnitTest
           h.fail("did not stop")
           error
         end
-        let m = it.next()?
+        let m = _ExpectIterMatch(h, it.next()?, j)?
         h.assert_false(m._disposed(), "before dispose " + j)
         got.push(m.start_pos().string() + "," +
           (m.start_pos() + m(0)?.size()).string())
@@ -329,7 +471,7 @@ class \nodoc\ iso _TestMatchesDisposeMatch is UnitTest
       h.assert_array_eq[String](
         ["0,0"; "1,1"; "2,2"; "2,3"; "3,3"; "4,4"], got, j)
 
-      let single = r("a\r\nb")?
+      let single = _ExpectMatch(h, r("a\r\nb"), j)?
       h.assert_false(single._disposed(), "apply before dispose " + j)
       single.dispose()
       h.assert_true(single._disposed(), "apply after dispose " + j)
@@ -343,42 +485,46 @@ class \nodoc\ iso _TestMatchesDisposeRegex is UnitTest
   fun apply(h: TestHelper) ? =>
     for jit in [true; false].values() do
       let j: String = "jit=" + jit.string()
-      // Dispose after the iterator has prefetched its first match.
       let r1 = Regex("a", jit)?
       _CheckJit(h, r1, jit)
       let it1 = r1.matches("aaa")
+      h.assert_true(it1.has_next(), "it1 fetch " + j)
       let p1 = it1._peek() as Match box
       h.assert_false(p1._disposed(), "p1 before dispose " + j)
       r1.dispose()
-      h.assert_false(it1.has_next(), j)
-      h.assert_false(try it1.next()?; true else false end, j)
-      h.assert_true(p1._disposed(), "p1 after next " + j)
+      h.assert_true(it1.has_next(), "it1 has_next yields disposed " + j)
+      h.assert_true(p1._disposed(), "p1 freed on has_next " + j)
+      h.assert_true(
+        it1.next()? is RegexDisposed, "it1 yields RegexDisposed " + j)
+      h.assert_false(it1.has_next(), "it1 done after RegexDisposed " + j)
       h.assert_true(it1._peek() is None, "it1 peek after next " + j)
 
-      // Dispose in the middle of iteration.
       let r2 = Regex("a", jit)?
       _CheckJit(h, r2, jit)
       let it2 = r2.matches("aaa")
-      let first = it2.next()?
+      let first = _ExpectIterMatch(h, it2.next()?, j)?
       h.assert_eq[USize](0, first.start_pos(), j)
       first.dispose()
       h.assert_true(it2.has_next(), j)
       let p2 = it2._peek() as Match box
       h.assert_false(p2._disposed(), "p2 before dispose " + j)
       r2.dispose()
-      h.assert_false(it2.has_next(), j)
-      h.assert_false(try it2.next()?; true else false end, j)
-      h.assert_true(p2._disposed(), "p2 after next " + j)
+      h.assert_true(it2.has_next(), "it2 has_next yields disposed " + j)
+      h.assert_true(p2._disposed(), "p2 freed on has_next " + j)
+      h.assert_true(
+        it2.next()? is RegexDisposed, "it2 yields RegexDisposed " + j)
+      h.assert_false(it2.has_next(), "it2 done after RegexDisposed " + j)
       h.assert_true(it2._peek() is None, "it2 peek after next " + j)
       h.assert_false(try it2.next()?; true else false end, j)
 
-      // Dispose before matches. This case passes through the null check in
-      // Regex._match, not the iterator's disposal check.
       let r3 = Regex("a", jit)?
       _CheckJit(h, r3, jit)
       r3.dispose()
       let it3 = r3.matches("aaa")
-      h.assert_false(it3.has_next(), j)
+      h.assert_true(it3.has_next(), "it3 has_next " + j)
+      h.assert_true(
+        it3.next()? is RegexDisposed, "it3 yields RegexDisposed " + j)
+      h.assert_false(it3.has_next(), "it3 done " + j)
       h.assert_false(try it3.next()?; true else false end, j)
     end
 
@@ -402,7 +548,7 @@ primitive \nodoc\ _LookaroundInvariants
           h.fail(what + ": more than " + cap.string() + " matches")
           error
         end
-        let m = it.next()?
+        let m = _ExpectIterMatch(h, it.next()?, what)?
         _CheckAttempt(h, it, subject, what)?
         let start = m.start_pos()
         if not ((start <= subject.size()) and _OnBoundary(subject, start)) then
@@ -418,6 +564,7 @@ primitive \nodoc\ _LookaroundInvariants
         let text: String = m(0)?
         h.assert_true(_ValidUtf8(text), what + ": invalid UTF-8 text")
         seq.push(start.string() + ":" + text)
+        m.dispose()
       end
       let s: Array[String] val = consume seq
       match first
@@ -508,7 +655,7 @@ class \nodoc\ iso _TestMatchesInvariants is UnitTest
               h.fail(what + ": too many matches")
               error
             end
-            let m = it.next()?
+            let m = _ExpectIterMatch(h, it.next()?, what)?
             let start = m.start_pos()
             let text: String = m(0)?
             let match_end = start + text.size()
@@ -544,17 +691,16 @@ class \nodoc\ iso _TestMatchesInvariants is UnitTest
           end
           // Nothing matches from where the iteration stopped. After an empty
           // last match, only another empty match may be there.
-          let found =
-            try
-              let options =
-                if last_empty then _PCRE2.not_empty_atstart() else 0 end
-              @pcre2_match_data_free_8(r._match(s, prev_end, options)?)
-              true
-            else
-              false
-            end
-          if found then
+          let options =
+            if last_empty then _PCRE2.not_empty_atstart() else U32(0) end
+          match \exhaustive\ r._match_or_error(s, prev_end, options)
+          | let rem: Match =>
+            rem.dispose()
             h.fail(what + ": a match remains from " + prev_end.string())
+            error
+          | RegexNoMatch => None
+          | let _: RegexMatchError =>
+            h.fail(what + ": unexpected error after iteration")
             error
           end
           match first
@@ -582,36 +728,43 @@ class \nodoc\ iso _TestMatchEndPosExclusive is UnitTest
       let j: String = "jit=" + jit.string()
       let r1 = Regex("b+", jit)?
       _CheckJit(h, r1, jit)
-      let m1 = r1("abbc")?
+      let m1 = _ExpectMatch(h, r1("abbc"), j)?
       h.assert_eq[USize](1, m1.start_pos(), j)
       h.assert_eq[USize](3, m1.end_pos_exclusive(), j)
+      m1.dispose()
 
       let r2 = Regex("x?", jit)?
       _CheckJit(h, r2, jit)
-      h.assert_eq[USize](0, r2("ab")?.end_pos_exclusive(), j)
-      h.assert_eq[USize](1, r2("ab", 1)?.end_pos_exclusive(), j)
-      h.assert_eq[USize](2, r2("ab", 2)?.end_pos_exclusive(), j)
+      h.assert_eq[USize](
+        0, _ExpectMatch(h, r2("ab"), j)?.end_pos_exclusive(), j)
+      h.assert_eq[USize](
+        1, _ExpectMatch(h, r2("ab", 1), j)?.end_pos_exclusive(), j)
+      h.assert_eq[USize](
+        2, _ExpectMatch(h, r2("ab", 2), j)?.end_pos_exclusive(), j)
 
       let r3 = Regex("a\\Kb", jit)?
       _CheckJit(h, r3, jit)
-      let m3 = r3("xab")?
+      let m3 = _ExpectMatch(h, r3("xab"), j)?
       h.assert_eq[USize](2, m3.start_pos(), j)
       h.assert_eq[USize](3, m3.end_pos_exclusive(), j)
+      m3.dispose()
 
       let r4 = Regex("é", jit)?
       _CheckJit(h, r4, jit)
-      let m4 = r4("aéb")?
+      let m4 = _ExpectMatch(h, r4("aéb"), j)?
       h.assert_eq[USize](1, m4.start_pos(), j)
       h.assert_eq[USize](3, m4.end_pos_exclusive(), j)
       h.assert_eq[USize](2, m4.end_pos(), j)
+      m4.dispose()
 
       // With `\K` inside a lookahead, PCRE2 reports a match that ends before
       // it starts. Only that order is part of the end_pos_exclusive contract,
       // so only the order is checked.
       let r5 = Regex._create_allow_lookaround_bsk("(?=ab\\K)", jit)?
       _CheckJit(h, r5, jit)
-      let m5 = r5("abab")?
+      let m5 = _ExpectMatch(h, r5("abab"), j)?
       h.assert_true(m5.end_pos_exclusive() < m5.start_pos(), j)
+      m5.dispose()
     end
 
 class \nodoc\ iso _TestMatchPositions is UnitTest
@@ -626,22 +779,25 @@ class \nodoc\ iso _TestMatchPositions is UnitTest
       let j: String = "jit=" + jit.string()
       let r1 = Regex("a\\Kb", jit)?
       _CheckJit(h, r1, jit)
-      let m1 = r1("xab")?
+      let m1 = _ExpectMatch(h, r1("xab"), j)?
       h.assert_eq[USize](2, m1.start_pos(), j)
       h.assert_eq[String]("b", m1(0)?, j)
       h.assert_eq[USize](2, m1.end_pos(), j)
+      m1.dispose()
 
       let r2 = Regex("a\\Ka", jit)?
       _CheckJit(h, r2, jit)
-      let m2 = r2("aaa")?
+      let m2 = _ExpectMatch(h, r2("aaa"), j)?
       h.assert_eq[USize](1, m2.start_pos(), j)
       h.assert_eq[USize](1, m2.end_pos(), j)
+      m2.dispose()
 
       // An empty match: end_pos is start_pos - 1, wrapping at offset 0.
       let r3 = Regex("x?", jit)?
       _CheckJit(h, r3, jit)
-      h.assert_eq[USize](USize.max_value(), r3("ab")?.end_pos(), j)
-      h.assert_eq[USize](0, r3("ab", 1)?.end_pos(), j)
+      h.assert_eq[USize](
+        USize.max_value(), _ExpectMatch(h, r3("ab"), j)?.end_pos(), j)
+      h.assert_eq[USize](0, _ExpectMatch(h, r3("ab", 1), j)?.end_pos(), j)
     end
 
 class \nodoc\ iso _TestSplitBoundaries is UnitTest
@@ -652,25 +808,35 @@ class \nodoc\ iso _TestSplitBoundaries is UnitTest
       let j: String = "jit=" + jit.string()
       let k = Regex("a\\Kb", jit)?
       _CheckJit(h, k, jit)
-      h.assert_array_eq[String](["xa"; "y"], k.split("xaby")?, j)
-      h.assert_array_eq[String](["aa"], k.split("aab")?, j)
-      h.assert_array_eq[String](["a"; "a"], k.split("abab")?, j)
+      h.assert_array_eq[String](
+        ["xa"; "y"], _ExpectSplit(h, k.split("xaby"), j)?, j)
+      h.assert_array_eq[String](["aa"], _ExpectSplit(h, k.split("aab"), j)?, j)
+      h.assert_array_eq[String](
+        ["a"; "a"], _ExpectSplit(h, k.split("abab"), j)?, j)
       let ek = Regex("a\\K", jit)?
       _CheckJit(h, ek, jit)
-      h.assert_array_eq[String](["xay"], ek.split("xay")?, j)
+      h.assert_array_eq[String](
+        ["xay"], _ExpectSplit(h, ek.split("xay"), j)?, j)
       let la = Regex("(?=y)", jit)?
       _CheckJit(h, la, jit)
-      h.assert_array_eq[String](["xay"], la.split("xay")?, j)
+      h.assert_array_eq[String](
+        ["xay"], _ExpectSplit(h, la.split("xay"), j)?, j)
       let c = Regex(",", jit)?
       _CheckJit(h, c, jit)
-      h.assert_array_eq[String](Array[String], c.split("a,b", 3)?, j)
-      h.assert_array_eq[String](Array[String], c.split("a,b", 5)?, j)
-      h.assert_array_eq[String](["a"; "b"; ""; "c"], c.split("a,b,,c")?, j)
-      h.assert_array_eq[String](["a"; "b"], c.split("a,b,")?, j)
-      h.assert_array_eq[String](["a"; "b"; ""], c.split("a,b,,")?, j)
-      h.assert_array_eq[String]([""], c.split(",")?, j)
-      h.assert_array_eq[String](Array[String], c.split("")?, j)
-      h.assert_array_eq[String](["b"; "c"], c.split("a,b,c", 2)?, j)
+      h.assert_array_eq[String](
+        Array[String], _ExpectSplit(h, c.split("a,b", 3), j)?, j)
+      h.assert_true(c.split("a,b", 5) is RegexInvalidOffset, "past end " + j)
+      h.assert_array_eq[String](
+        ["a"; "b"; ""; "c"], _ExpectSplit(h, c.split("a,b,,c"), j)?, j)
+      h.assert_array_eq[String](
+        ["a"; "b"], _ExpectSplit(h, c.split("a,b,"), j)?, j)
+      h.assert_array_eq[String](
+        ["a"; "b"; ""], _ExpectSplit(h, c.split("a,b,,"), j)?, j)
+      h.assert_array_eq[String]([""], _ExpectSplit(h, c.split(","), j)?, j)
+      h.assert_array_eq[String](
+        Array[String], _ExpectSplit(h, c.split(""), j)?, j)
+      h.assert_array_eq[String](
+        ["b"; "c"], _ExpectSplit(h, c.split("a,b,c", 2), j)?, j)
     end
 
 class \nodoc\ iso _TestSplitLookaroundKeep is UnitTest
@@ -691,7 +857,7 @@ class \nodoc\ iso _TestSplitLookaroundKeep is UnitTest
         let what: String = p + " / " + s + " jit=" + jit.string()
         let r = Regex._create_allow_lookaround_bsk(p, jit)?
         _CheckJit(h, r, jit)
-        let pieces: Array[String] val = r.split(s)?
+        let pieces: Array[String] val = _ExpectSplit(h, r.split(s), what)?
         for piece in pieces.values() do
           h.assert_true(_ValidUtf8(piece), what + ": invalid UTF-8 piece")
         end
@@ -735,7 +901,7 @@ class \nodoc\ iso _TestSplitIteratorOracle is UnitTest
               h.fail(what + ": too many matches")
               error
             end
-            let m = it.next()?
+            let m = _ExpectIterMatch(h, it.next()?, what)?
             let text: String = m(0)?
             if text.size() > 0 then
               expect.push(s.substring(off.isize(), m.start_pos().isize()))
@@ -746,7 +912,8 @@ class \nodoc\ iso _TestSplitIteratorOracle is UnitTest
           if off < s.size() then
             expect.push(s.substring(off.isize()))
           end
-          h.assert_array_eq[String](expect, r.split(s)?, what)
+          h.assert_array_eq[String](
+            expect, _ExpectSplit(h, r.split(s), what)?, what)
         end
       end
     end
@@ -793,10 +960,11 @@ class \nodoc\ iso _TestApply is UnitTest
 
   fun apply(h: TestHelper) ? =>
     let r = Regex("\\d+")?
-    let m = r("ab1234")?
+    let m = _ExpectMatch(h, r("ab1234"))?
     h.assert_eq[String](m(0)?, "1234")
     h.assert_eq[USize](USize(2), m.start_pos())
     h.assert_eq[USize](USize(5), m.end_pos())
+    m.dispose()
 
 class \nodoc\ iso _TestGroups is UnitTest
   """
@@ -806,34 +974,34 @@ class \nodoc\ iso _TestGroups is UnitTest
 
   fun apply(h: TestHelper) ? =>
     let r = Regex("""(\d+)?\.(\d+)?""")?
-    let m1 = r("123.456")?
+    let m1 = _ExpectMatch(h, r("123.456"))?
     h.assert_eq[String](m1(0)?, "123.456")
     h.assert_eq[String](m1(1)?, "123")
     h.assert_eq[String](m1(2)?, "456")
     h.assert_array_eq[String](m1.groups(), ["123"; "456"])
+    m1.dispose()
 
-    let m2 = r("123.")?
+    let m2 = _ExpectMatch(h, r("123."))?
     h.assert_eq[String](m2(0)?, "123.")
     h.assert_eq[String](m2(1)?, "123")
     h.assert_error({() ? => m2(2)? })
     h.assert_array_eq[String](m2.groups(), ["123"; ""])
+    m2.dispose()
 
-    let m3 = r(".456")?
+    let m3 = _ExpectMatch(h, r(".456"))?
     h.assert_eq[String](m3(0)?, ".456")
     h.assert_error({() ? => m3(1)? })
     h.assert_eq[String](m3(2)?, "456")
     h.assert_array_eq[String](m3.groups(), [""; "456"])
+    m3.dispose()
 
-class \nodoc\ iso _TestEq is UnitTest
-  """
-  Tests eq operator.
-  """
-  fun name(): String => "regex/Regex.eq"
+class \nodoc\ iso _TestHasMatch is UnitTest
+  fun name(): String => "regex/Regex.has_match"
 
   fun apply(h: TestHelper) ? =>
     let r = Regex("\\d+")?
-    h.assert_true(r == "1234", """ \d+ =~ "1234" """)
-    h.assert_true(r != "asdf", """ \d+ !~ "asdf" """)
+    h.assert_true(_ExpectBool(h, r.has_match("1234"))?, "has_match 1234")
+    h.assert_false(_ExpectBool(h, r.has_match("asdf"))?, "has_match asdf")
 
 class \nodoc\ iso _TestMatchIterator is UnitTest
   """
@@ -845,18 +1013,24 @@ class \nodoc\ iso _TestMatchIterator is UnitTest
     let r = Regex("([+-]?\\s*\\d+[dD]\\d+|[+-]?\\s*\\d+)")?
     let matches = r.matches("9d6+4d20+30-5d5+12-60")
 
-    let m1 = matches.next()?
+    let m1 = _ExpectIterMatch(h, matches.next()?)?
     h.assert_eq[String](m1(0)?, "9d6")
-    let m2 = matches.next()?
+    m1.dispose()
+    let m2 = _ExpectIterMatch(h, matches.next()?)?
     h.assert_eq[String](m2(0)?, "+4d20")
-    let m3 = matches.next()?
+    m2.dispose()
+    let m3 = _ExpectIterMatch(h, matches.next()?)?
     h.assert_eq[String](m3(0)?, "+30")
-    let m4 = matches.next()?
+    m3.dispose()
+    let m4 = _ExpectIterMatch(h, matches.next()?)?
     h.assert_eq[String](m4(0)?, "-5d5")
-    let m5 = matches.next()?
+    m4.dispose()
+    let m5 = _ExpectIterMatch(h, matches.next()?)?
     h.assert_eq[String](m5(0)?, "+12")
-    let m6 = matches.next()?
+    m5.dispose()
+    let m6 = _ExpectIterMatch(h, matches.next()?)?
     h.assert_eq[String](m6(0)?, "-60")
+    m6.dispose()
     h.assert_false(matches.has_next())
 
 class \nodoc\ iso _TestMatchIteratorEmpty is UnitTest
@@ -881,9 +1055,11 @@ class \nodoc\ iso _TestSplit is UnitTest
   fun apply(h: TestHelper) ? =>
     h.assert_array_eq[String](
       ["ab"; "cd"; "ef"],
-      Regex("\\d+")?.split("ab12cd34ef")?)
-    h.assert_array_eq[String](["abcdef"], Regex("\\d*")?.split("abcdef")?)
-    h.assert_array_eq[String](["abc"; "def"], Regex("\\d*")?.split("abc1def")?)
+      _ExpectSplit(h, Regex("\\d+")?.split("ab12cd34ef"))?)
+    h.assert_array_eq[String](
+      ["abcdef"], _ExpectSplit(h, Regex("\\d*")?.split("abcdef"))?)
+    h.assert_array_eq[String](
+      ["abc"; "def"], _ExpectSplit(h, Regex("\\d*")?.split("abc1def"))?)
 
 class \nodoc\ iso _TestError is UnitTest
   """
@@ -978,33 +1154,49 @@ class \nodoc\ iso _TestCompileOptionBehavior is UnitTest
     for jit in [true; false].values() do
       let j: String = "jit=" + jit.string()
       _CheckJit(h, Regex("abc", jit where options = [RegexCaseless])?, jit)
-      h.assert_false(Regex("abc", jit)? == "ABC", j)
+      h.assert_false(_ExpectBool(h, Regex("abc", jit)?.has_match("ABC"), j)?, j)
       h.assert_true(
-        Regex("abc", jit where options = [RegexCaseless])? == "ABC", j)
+        _ExpectBool(
+          h,
+          Regex("abc", jit where options = [RegexCaseless])?.has_match("ABC"),
+          j)?,
+        j)
 
-      h.assert_false(Regex("^b", jit)? == "a\nb", j)
+      h.assert_false(_ExpectBool(h, Regex("^b", jit)?.has_match("a\nb"), j)?, j)
       h.assert_true(
-        Regex("^b", jit where options = [RegexMultiline])? == "a\nb", j)
+        _ExpectBool(
+          h,
+          Regex("^b", jit where options = [RegexMultiline])?.has_match("a\nb"),
+          j)?,
+        j)
 
-      h.assert_false(Regex("a.b", jit)? == "a\nb", j)
+      h.assert_false(
+        _ExpectBool(h, Regex("a.b", jit)?.has_match("a\nb"), j)?, j)
       h.assert_true(
-        Regex("a.b", jit where options = [RegexDotAll])? == "a\nb", j)
+        _ExpectBool(
+          h,
+          Regex("a.b", jit where options = [RegexDotAll])?.has_match("a\nb"),
+          j)?,
+        j)
 
-      h.assert_eq[USize](1, Regex("b", jit)?("ab")?.start_pos(), j)
+      h.assert_eq[USize](
+        1, _ExpectMatch(h, Regex("b", jit)?("ab"), j)?.start_pos(), j)
       let anchored = Regex("b", jit where options = [RegexAnchored])?
-      h.assert_false(anchored == "ab", j)
-      h.assert_eq[USize](1, anchored("ab", 1)?.start_pos(), j)
+      h.assert_false(_ExpectBool(h, anchored.has_match("ab"), j)?, j)
+      h.assert_eq[USize](
+        1, _ExpectMatch(h, anchored("ab", 1), j)?.start_pos(), j)
 
-      h.assert_true(Regex("a", jit)? == "ab", j)
+      h.assert_true(_ExpectBool(h, Regex("a", jit)?.has_match("ab"), j)?, j)
       let end_anchored = Regex("a", jit where options = [RegexEndAnchored])?
-      h.assert_false(end_anchored == "ab", j)
-      h.assert_eq[USize](1, end_anchored("ba")?.start_pos(), j)
+      h.assert_false(_ExpectBool(h, end_anchored.has_match("ab"), j)?, j)
+      h.assert_eq[USize](
+        1, _ExpectMatch(h, end_anchored("ba"), j)?.start_pos(), j)
     end
 
 class \nodoc\ iso _TestCompileOptionAnchors is UnitTest
   """
   The anchoring options apply to every search of matches, split, replace,
-  apply at an offset and a MatchIterator from an offset, and they anchor to
+  apply at an offset and matches from an offset, and they anchor to
   the offset where the search starts and to the end of the subject, not to
   each line.
   """
@@ -1022,16 +1214,21 @@ class \nodoc\ iso _TestCompileOptionAnchors is UnitTest
       let j: String = "jit=" + jit.string()
       let start = Regex("a", jit, anchored)?
       _CheckJit(h, start, jit)
-      let xxb = start.replace("aab", "x" where global = true)?
+      let xxb =
+        _ExpectReplace(h, start.replace("aab", "x" where global = true), j)?
       h.assert_eq[String]("xxb", consume xxb, j)
       let b = Regex("b", jit, anchored)?
-      h.assert_error({() ? => b.replace("ab", "x")? }, j)
-      let ax = b.replace("ab", "x", 1)?
+      h.assert_false(_ExpectBool(h, b.has_match("ab", 0), j)?, j)
+      h.assert_true(_ExpectBool(h, b.has_match("ab", 1), j)?, j)
+      h.assert_true(b.replace("ab", "x") is RegexNoMatch, j)
+      let ax = _ExpectReplace(h, b.replace("ab", "x", 1), j)?
       h.assert_eq[String]("ax", consume ax, j)
       let runs = _Iterate(h, start.matches("aaba"), "aaba", j)?
       h.assert_array_eq[String](["0,1"; "1,2"], runs, j)
       h.assert_array_eq[String](
-        [""; "a,b"], Regex(",", jit, anchored)?.split(",a,b")?, j)
+        [""; "a,b"],
+        _ExpectSplit(h, Regex(",", jit, anchored)?.split(",a,b"), j)?,
+        j)
       // With RegexAnchored, iteration stops after an empty match if no
       // non-empty match starts at the same offset.
       let stars =
@@ -1043,38 +1240,46 @@ class \nodoc\ iso _TestCompileOptionAnchors is UnitTest
       let k = _Iterate(h, gaps, "abab", j)?
       h.assert_array_eq[String](["1,2"; "3,4"], k, j)
       h.assert_array_eq[String](
-        ["a,b"], Regex(",", jit, end_anchored)?.split("a,b,")?, j)
+        ["a,b"],
+        _ExpectSplit(h, Regex(",", jit, end_anchored)?.split("a,b,"), j)?,
+        j)
 
       let finish = Regex("a", jit, end_anchored)?
       _CheckJit(h, finish, jit)
       let last = _Iterate(h, finish.matches("aaa"), "aaa", j)?
       h.assert_array_eq[String](["2,3"], last, j)
-      let aax = finish.replace("aaa", "X" where global = true)?
+      let aax =
+        _ExpectReplace(h, finish.replace("aaa", "X" where global = true), j)?
       h.assert_eq[String]("aaX", consume aax, j)
 
       let whole = Regex("\\d+", jit, both)?
-      h.assert_true(whole == "123", j)
-      h.assert_false(whole == "123abc", j)
-      h.assert_false(whole == "abc123", j)
-      h.assert_false(whole == "123\n", j)
-      h.assert_true(Regex("\\d+", jit, anchored)? == "123abc", j)
+      h.assert_true(_ExpectBool(h, whole.has_match("123"), j)?, j)
+      h.assert_false(_ExpectBool(h, whole.has_match("123abc"), j)?, j)
+      h.assert_false(_ExpectBool(h, whole.has_match("abc123"), j)?, j)
+      h.assert_false(_ExpectBool(h, whole.has_match("123\n"), j)?, j)
+      h.assert_true(
+        _ExpectBool(h, Regex("\\d+", jit, anchored)?.has_match("123abc"), j)?,
+        j)
 
       // RegexAnchored anchors at the offset where the search starts, and
       // RegexEndAnchored at the end of the subject, not at the start or end of
       // a line. The assert_eq and the last assert_true show that
       // RegexMultiline is active.
       let start_b = Regex("^b", jit, start_lines)?
-      h.assert_false(start_b == "a\nb", j)
-      h.assert_eq[USize](2, start_b("a\nb", 2)?.start_pos(), j)
-      h.assert_false(Regex("a$", jit, end_lines)? == "a\nb", j)
-      h.assert_true(Regex("^b", jit, end_lines)? == "a\nb", j)
+      h.assert_false(_ExpectBool(h, start_b.has_match("a\nb"), j)?, j)
+      h.assert_eq[USize](
+        2, _ExpectMatch(h, start_b("a\nb", 2), j)?.start_pos(), j)
+      h.assert_false(
+        _ExpectBool(h, Regex("a$", jit, end_lines)?.has_match("a\nb"), j)?, j)
+      h.assert_true(
+        _ExpectBool(h, Regex("^b", jit, end_lines)?.has_match("a\nb"), j)?, j)
 
       // With RegexAnchored, a MatchIterator's first search starts at its
       // offset.
-      let from_one = MatchIterator(Regex("b", jit, anchored)?, "abb", 1)
+      let from_one = Regex("b", jit, anchored)?.matches("abb", 1)
       h.assert_array_eq[String](
         ["1,2"; "2,3"], _Iterate(h, from_one, "abb", j)?, j)
-      let from_zero = MatchIterator(Regex("b", jit, anchored)?, "abb", 0)
+      let from_zero = Regex("b", jit, anchored)?.matches("abb", 0)
       h.assert_eq[USize](0, _Iterate(h, from_zero, "abb", j)?.size(), j)
     end
 
@@ -1093,68 +1298,98 @@ class \nodoc\ iso _TestCompileOptionDocs is UnitTest
       // The second alternative of each pattern shows that the option is set.
       let caseless =
         Regex("(?-i:abc)|xyz", jit where options = [RegexCaseless])?
-      h.assert_false(caseless == "ABC", j)
-      h.assert_true(caseless == "XYZ", j)
+      h.assert_false(_ExpectBool(h, caseless.has_match("ABC"), j)?, j)
+      h.assert_true(_ExpectBool(h, caseless.has_match("XYZ"), j)?, j)
       let multiline =
         Regex("(?-m:^b)|^c", jit where options = [RegexMultiline])?
-      h.assert_false(multiline == "a\nb", j)
-      h.assert_true(multiline == "a\nc", j)
+      h.assert_false(_ExpectBool(h, multiline.has_match("a\nb"), j)?, j)
+      h.assert_true(_ExpectBool(h, multiline.has_match("a\nc"), j)?, j)
       let dotall = Regex("(?-s:a.b)|c.d", jit where options = [RegexDotAll])?
-      h.assert_false(dotall == "a\nb", j)
-      h.assert_true(dotall == "c\nd", j)
+      h.assert_false(_ExpectBool(h, dotall.has_match("a\nb"), j)?, j)
+      h.assert_true(_ExpectBool(h, dotall.has_match("c\nd"), j)?, j)
       // A setting at the end of a pattern has no effect.
-      h.assert_false(Regex("a.b(?s)", jit)? == "a\nb", j)
-      h.assert_true(Regex("(?s)a.b", jit)? == "a\nb", j)
+      h.assert_false(
+        _ExpectBool(h, Regex("a.b(?s)", jit)?.has_match("a\nb"), j)?, j)
+      h.assert_true(
+        _ExpectBool(h, Regex("(?s)a.b", jit)?.has_match("a\nb"), j)?, j)
       // (?i) in front of a start-of-pattern setting does not compile; the
       // option with a pattern that starts with the same setting does.
       h.assert_error({() ? => Regex("(?i)(*UCP)\\w+", jit)? }, j)
       h.assert_true(
-        Regex("(*UCP)abc", jit where options = [RegexCaseless])? == "ABC", j)
+        _ExpectBool(
+          h,
+          Regex("(*UCP)abc", jit where options = [RegexCaseless])?
+            .has_match("ABC"),
+          j)?,
+        j)
       // (*UCP) can go in front of a pattern that starts with a setting.
-      h.assert_true(Regex("(*UCP)(*CRLF)\\w$", jit)? == "é", j)
+      h.assert_true(
+        _ExpectBool(h, Regex("(*UCP)(*CRLF)\\w$", jit)?.has_match("é"), j)?, j)
       // $ and \Z accept a newline at the end; \z does not.
-      h.assert_true(Regex("abc$", jit)? == "abc\n", j)
-      h.assert_true(Regex("\\Aabc\\Z", jit)? == "abc\n", j)
-      h.assert_false(Regex("abc\\z", jit)? == "abc\n", j)
+      h.assert_true(
+        _ExpectBool(h, Regex("abc$", jit)?.has_match("abc\n"), j)?, j)
+      h.assert_true(
+        _ExpectBool(h, Regex("\\Aabc\\Z", jit)?.has_match("abc\n"), j)?, j)
+      h.assert_false(
+        _ExpectBool(h, Regex("abc\\z", jit)?.has_match("abc\n"), j)?, j)
       // Caseless folds one character at a time, by Unicode rules.
       let strasse = Regex("straße", jit where options = [RegexCaseless])?
-      h.assert_false(strasse == "STRASSE", j)
-      h.assert_true(strasse == "STRAßE", j)
-      h.assert_true(Regex("é", jit where options = [RegexCaseless])? == "É", j)
+      h.assert_false(_ExpectBool(h, strasse.has_match("STRASSE"), j)?, j)
+      h.assert_true(_ExpectBool(h, strasse.has_match("STRAßE"), j)?, j)
+      h.assert_true(
+        _ExpectBool(
+          h,
+          Regex("é", jit where options = [RegexCaseless])?.has_match("É"),
+          j)?,
+        j)
       let ascii_options: Array[RegexCompileOption] val =
         [RegexCaseless; RegexAnchored; RegexEndAnchored]
       let ascii = Regex("[a-z]+", jit, ascii_options)?
-      h.assert_true(ascii == "\u212A", j)
-      h.assert_true(ascii == "\u017F", j)
+      h.assert_true(_ExpectBool(h, ascii.has_match("\u212A"), j)?, j)
+      h.assert_true(_ExpectBool(h, ascii.has_match("\u017F"), j)?, j)
       let whole: Array[RegexCompileOption] val =
         [RegexAnchored; RegexEndAnchored]
       let both_cases = Regex("[A-Za-z]+", jit, whole)?
-      h.assert_false(both_cases == "\u212A", j)
-      h.assert_true(both_cases == "Kelvin", j)
+      h.assert_false(_ExpectBool(h, both_cases.has_match("\u212A"), j)?, j)
+      h.assert_true(_ExpectBool(h, both_cases.has_match("Kelvin"), j)?, j)
       // RegexMultiline does not change \A, \Z or \z.
       let starts =
         Regex("\\Ab|a\\Z|a\\z", jit where options = [RegexMultiline])?
-      h.assert_false(starts == "a\nb", j)
+      h.assert_false(_ExpectBool(h, starts.has_match("a\nb"), j)?, j)
       h.assert_true(
-        Regex("^b", jit where options = [RegexMultiline])? == "a\nb", j)
+        _ExpectBool(
+          h,
+          Regex("^b", jit where options = [RegexMultiline])?.has_match("a\nb"),
+          j)?,
+        j)
       // These patterns cannot turn off RegexAnchored or RegexEndAnchored. Each
       // control shows that the pattern matches without the option.
       let anchored: Array[RegexCompileOption] val = [RegexAnchored]
       let end_anchored: Array[RegexCompileOption] val = [RegexEndAnchored]
       for p in ["\\Ka"; "(?<=b)a"; "(*NO_START_OPT)a"; "x|a"].values() do
-        h.assert_true(Regex(p, jit)? == "ba", p + " " + j)
-        h.assert_false(Regex(p, jit, anchored)? == "ba", p + " " + j)
+        h.assert_true(
+          _ExpectBool(h, Regex(p, jit)?.has_match("ba"), p + " " + j)?,
+          p + " " + j)
+        h.assert_false(
+          _ExpectBool(
+            h, Regex(p, jit, anchored)?.has_match("ba"), p + " " + j)?,
+          p + " " + j)
       end
       for p in ["a(*ACCEPT)b"; "a(?=b)"; "a\\K(?=b)"; "a|ab(*COMMIT)x"].values()
       do
-        h.assert_true(Regex(p, jit)? == "ab", p + " " + j)
-        h.assert_false(Regex(p, jit, end_anchored)? == "ab", p + " " + j)
+        h.assert_true(
+          _ExpectBool(h, Regex(p, jit)?.has_match("ab"), p + " " + j)?,
+          p + " " + j)
+        h.assert_false(
+          _ExpectBool(
+            h, Regex(p, jit, end_anchored)?.has_match("ab"), p + " " + j)?,
+          p + " " + j)
       end
       // When (*ACCEPT) fires before the end of the subject, the match fails
       // at that start position. PCRE2's JIT gets this wrong; see
       // RegexEndAnchored.
       let accept = Regex("a*?b(*ACCEPT)|a*bc", jit, end_anchored)?
-      h.assert_false(accept == "abc", j)
+      h.assert_false(_ExpectBool(h, accept.has_match("abc"), j)?, j)
     end
 
 class \nodoc\ iso _TestCompileOptionValidity is UnitTest
@@ -1247,16 +1482,16 @@ class \nodoc\ iso _TestCompileOptionSendable is UnitTest
     let plain: Regex val = Regex("a")?
     let no_jit: Regex iso = Regex("a", false)?
     let caseless: Regex val = Regex("a" where options = [RegexCaseless])?
-    h.assert_true(plain == "a")
-    h.assert_true((consume no_jit) == "a")
-    h.assert_true(caseless == "A")
+    h.assert_true(_ExpectBool(h, plain.has_match("a"))?)
+    h.assert_true(_ExpectBool(h, (consume no_jit).has_match("a"))?)
+    h.assert_true(_ExpectBool(h, caseless.has_match("A"))?)
 
 class \nodoc\ iso _TestCompileOptionAnchorOracle is UnitTest
   """
   `RegexAnchored` gives the same results as `\G(?:...)` around the pattern,
   `RegexEndAnchored` the same as `(?:...)\z` around it, and both together the
-  same as `\G(?:...)\z`, for `matches`, `split`, a `MatchIterator` from an
-  offset, `apply` at an offset and a global `replace` at an offset.
+  same as `\G(?:...)\z`, for `matches`, `split`, `matches` from an offset,
+  `apply` at an offset and a global `replace` at an offset.
   """
   fun name(): String => "regex/RegexCompileOption/anchor-oracle"
 
@@ -1286,20 +1521,58 @@ class \nodoc\ iso _TestCompileOptionAnchorOracle is UnitTest
               _Iterate(h, inline.matches(s), s, what)?,
               _Iterate(h, option.matches(s), s, what)?,
               what)
-            h.assert_array_eq[String](inline.split(s)?, option.split(s)?, what)
+            h.assert_array_eq[String](
+              _ExpectSplit(h, inline.split(s), what)?,
+              _ExpectSplit(h, option.split(s), what)?,
+              what)
             var off: USize = 0
             while off <= s.size().min(2) do
               let at: String = what + " offset " + off.string()
-              h.assert_eq[String](
-                _Found(inline, s, off), _Found(option, s, off), at)
+              let found_inline = _Found(inline, s, off)
+              let found_option = _Found(option, s, off)
+              h.assert_eq[String](found_inline, found_option, at)
+              let hm_option: String =
+                match \exhaustive\ option.has_match(s, off)
+                | true => "match"
+                | false => "none"
+                | let err: RegexMatchError => _ErrorTag(err)
+                end
+              let expected_hm: String =
+                match \exhaustive\ option(s, off)
+                | let m: Match =>
+                  m.dispose()
+                  "match"
+                | RegexNoMatch => "none"
+                | let err: RegexMatchError => _ErrorTag(err)
+                end
+              h.assert_eq[String](expected_hm, hm_option, at + " has_match")
               h.assert_eq[String](
                 _Replaced(inline, s, off), _Replaced(option, s, off), at)
-              h.assert_array_eq[String](
-                _Iterate(h, MatchIterator(inline, s, off), s, at)?,
-                _Iterate(h, MatchIterator(option, s, off), s, at)?,
-                at)
-              h.assert_array_eq[String](
-                inline.split(s, off)?, option.split(s, off)?, at)
+              if _OnBoundary(s, off) then
+                h.assert_array_eq[String](
+                  _Iterate(h, inline.matches(s, off), s, at)?,
+                  _Iterate(h, option.matches(s, off), s, at)?,
+                  at)
+                h.assert_array_eq[String](
+                  _ExpectSplit(h, inline.split(s, off), at)?,
+                  _ExpectSplit(h, option.split(s, off), at)?,
+                  at)
+              else
+                let i_it = inline.matches(s, off)
+                let o_it = option.matches(s, off)
+                h.assert_true(i_it.has_next(), at + " inline mid has_next")
+                h.assert_true(o_it.has_next(), at + " option mid has_next")
+                h.assert_true(
+                  i_it.next()? is RegexInvalidOffset, at + " inline mid iter")
+                h.assert_true(
+                  o_it.next()? is RegexInvalidOffset, at + " option mid iter")
+                h.assert_true(
+                  inline.split(s, off) is RegexInvalidOffset,
+                  at + " inline mid split")
+                h.assert_true(
+                  option.split(s, off) is RegexInvalidOffset,
+                  at + " option mid split")
+              end
               off = off + 1
             end
           end
@@ -1307,26 +1580,44 @@ class \nodoc\ iso _TestCompileOptionAnchorOracle is UnitTest
       end
     end
 
+primitive \nodoc\ _ErrorTag
+  fun apply(err: RegexReplaceError): String =>
+    match \exhaustive\ err
+    | RegexDisposed => "disposed"
+    | RegexInvalidOffset => "invalid-offset"
+    | RegexInvalidUtf8 => "invalid-utf8"
+    | RegexLimitExceeded => "limit"
+    | RegexEngineError => "engine"
+    | RegexInvalidReplacement => "invalid-replacement"
+    end
+
 primitive \nodoc\ _Found
   """
-  The positions of the match at `offset` as "start,end", or "none".
+  The positions of the match at `offset` as "start,end", "none", or an error
+  tag.
   """
   fun apply(r: Regex, subject: String, offset: USize): String =>
-    try
-      let m = r(subject, offset)?
-      let found = m.start_pos().string() + "," + m.end_pos_exclusive().string()
+    match \exhaustive\ r(subject, offset)
+    | let m: Match =>
+      let found: String =
+        m.start_pos().string() + "," + m.end_pos_exclusive().string()
       m.dispose()
       found
-    else
-      "none"
+    | RegexNoMatch => "none"
+    | let err: RegexMatchError => _ErrorTag(err)
     end
 
 primitive \nodoc\ _Replaced
   """
-  The result of a global replace with "X" from `offset`, or "error".
+  The result of a global replace with "X" from `offset`, "none", or an error
+  tag.
   """
   fun apply(r: Regex, subject: String, offset: USize): String =>
-    try r.replace(subject, "X", offset where global = true)? else "error" end
+    match \exhaustive\ r.replace(subject, "X", offset where global = true)
+    | let s: String iso => consume s
+    | RegexNoMatch => "none"
+    | let err: RegexReplaceError => _ErrorTag(err)
+    end
 
 class \nodoc\ iso _TestIndex is UnitTest
   fun name(): String => "regex/Regex.index"
@@ -1337,24 +1628,34 @@ class \nodoc\ iso _TestIndex is UnitTest
 
       let named = Regex("(?<year>\\d+)-(?<month>\\d+)", jit)?
       _CheckJit(h, named, jit)
-      h.assert_eq[USize](1, named.index("year")?, "year" + tag')
-      h.assert_eq[USize](2, named.index("month")?, "month" + tag')
+      h.assert_eq[USize](
+        1, _ExpectIndex(h, named.index("year"), "year" + tag')?, "year" + tag')
+      h.assert_eq[USize](
+        2,
+        _ExpectIndex(h, named.index("month"), "month" + tag')?,
+        "month" + tag')
       let sliced = "year-month".trim(0, 4)
       h.assert_false(sliced.is_null_terminated(), "sliced not nul" + tag')
-      h.assert_eq[USize](1, named.index(sliced)?, "trimmed" + tag')
-      h.assert_error({() ? => named.index("missing")? }, "missing" + tag')
-      h.assert_error({() ? => named.index("")? }, "empty" + tag')
-      h.assert_error({() ? => named.index("year\0")? }, "trailing nul" + tag')
-      h.assert_error(
-        {() ? => named.index("year\0extra")? }, "embedded nul" + tag')
+      h.assert_eq[USize](
+        1,
+        _ExpectIndex(h, named.index(sliced), "trimmed" + tag')?,
+        "trimmed" + tag')
+      h.assert_true(
+        named.index("missing") is RegexCaptureNotFound, "missing" + tag')
+      h.assert_true(named.index("") is RegexCaptureNotFound, "empty" + tag')
+      h.assert_true(
+        named.index("year\0") is RegexCaptureNotFound, "trailing nul" + tag')
+      h.assert_true(
+        named.index("year\0extra") is RegexCaptureNotFound,
+        "embedded nul" + tag')
 
       let mixed = Regex("(\\d+)-(?<month>\\d+)-(\\d+)-(?<day>\\d+)", jit)?
       _CheckJit(h, mixed, jit)
-      let month_idx = mixed.index("month")?
-      let day_idx = mixed.index("day")?
+      let month_idx = _ExpectIndex(h, mixed.index("month"), "month" + tag')?
+      let day_idx = _ExpectIndex(h, mixed.index("day"), "day" + tag')?
       h.assert_eq[USize](2, month_idx, "mixed month" + tag')
       h.assert_eq[USize](4, day_idx, "mixed day" + tag')
-      let m = mixed("2026-12-00-02")?
+      let m = _ExpectMatch(h, mixed("2026-12-00-02"), "mixed" + tag')?
       h.assert_eq[String]("12", m(month_idx.u32())?, "apply month" + tag')
       h.assert_eq[String](
         m.find("month")?, m(month_idx.u32())?, "find month" + tag')
@@ -1364,22 +1665,34 @@ class \nodoc\ iso _TestIndex is UnitTest
 
       let branch_reset = Regex("(?|(?<x>a)|(?<x>b))", jit)?
       _CheckJit(h, branch_reset, jit)
-      h.assert_eq[USize](1, branch_reset.index("x")?, "branch reset" + tag')
+      h.assert_eq[USize](
+        1,
+        _ExpectIndex(h, branch_reset.index("x"), "branch reset" + tag')?,
+        "branch reset" + tag')
 
       let unnamed = Regex("(\\d+)", jit)?
       _CheckJit(h, unnamed, jit)
-      h.assert_error({() ? => unnamed.index("x")? }, "no named captures" + tag')
+      h.assert_true(
+        unnamed.index("x") is RegexCaptureNotFound, "no named captures" + tag')
 
       let dup = Regex("(?J)(?<x>a)(?<y>b)|(?<x>c)", jit)?
       _CheckJit(h, dup, jit)
-      h.assert_error({() ? => dup.index("x")? }, "duplicate name" + tag')
-      h.assert_eq[USize](2, dup.index("y")?, "unique under (?J)" + tag')
+      h.assert_true(
+        dup.index("x") is RegexDuplicateCaptureName, "duplicate name" + tag')
+      h.assert_eq[USize](
+        2,
+        _ExpectIndex(h, dup.index("y"), "unique under (?J)" + tag')?,
+        "unique under (?J)" + tag')
 
       let disposed = Regex("(?<year>\\d+)", jit)?
       _CheckJit(h, disposed, jit)
-      h.assert_eq[USize](1, disposed.index("year")?, "before dispose" + tag')
+      h.assert_eq[USize](
+        1,
+        _ExpectIndex(h, disposed.index("year"), "before dispose" + tag')?,
+        "before dispose" + tag')
       disposed.dispose()
-      h.assert_error({() ? => disposed.index("year")? }, "after dispose" + tag')
+      h.assert_true(
+        disposed.index("year") is RegexDisposed, "after dispose" + tag')
     end
 
 class \nodoc\ iso _TestSplitDispose is UnitTest
@@ -1390,11 +1703,14 @@ class \nodoc\ iso _TestSplitDispose is UnitTest
       let tag': String = " jit=" + jit.string()
       let r = Regex(",", jit)?
       _CheckJit(h, r, jit)
-      h.assert_array_eq[String](["a"; "b"], r.split("a,b")?, "before" + tag')
+      h.assert_array_eq[String](
+        ["a"; "b"],
+        _ExpectSplit(h, r.split("a,b"), "before" + tag')?,
+        "before" + tag')
       r.dispose()
-      h.assert_error({() ? => r.split("a,b")? }, "non-empty" + tag')
-      h.assert_error({() ? => r.split("")? }, "empty" + tag')
-      h.assert_error({() ? => r.split("a,b", 5)? }, "past end" + tag')
+      h.assert_true(r.split("a,b") is RegexDisposed, "non-empty" + tag')
+      h.assert_true(r.split("") is RegexDisposed, "empty" + tag')
+      h.assert_true(r.split("a,b", 5) is RegexDisposed, "past end" + tag')
     end
 
 class \nodoc\ iso _TestSplitReuse is UnitTest
@@ -1409,12 +1725,16 @@ class \nodoc\ iso _TestSplitReuse is UnitTest
       let opt = Regex(",(x)?,(?(1)y|z)", jit)?
       _CheckJit(h, opt, jit)
       h.assert_array_eq[String](
-        ["a"; "b"; "c"; "d"], opt.split("a,x,yb,,zc,x,yd")?, "optional" + tag')
+        ["a"; "b"; "c"; "d"],
+        _ExpectSplit(h, opt.split("a,x,yb,,zc,x,yd"), "optional" + tag')?,
+        "optional" + tag')
 
       let keep = Regex("a\\Kb", jit)?
       _CheckJit(h, keep, jit)
       h.assert_array_eq[String](
-        ["xa"; "ya"; "z"], keep.split("xabyabz")?, "keep" + tag')
+        ["xa"; "ya"; "z"],
+        _ExpectSplit(h, keep.split("xabyabz"), "keep" + tag')?,
+        "keep" + tag')
 
       // Distinct pieces with a trailing non-matching tail so every iteration's
       // offsets and the final no-match exit are checked.
@@ -1432,7 +1752,8 @@ class \nodoc\ iso _TestSplitReuse is UnitTest
         end
       let comma = Regex(",", jit)?
       _CheckJit(h, comma, jit)
-      let parts: Array[String] val = comma.split(subject)?
+      let parts: Array[String] val =
+        _ExpectSplit(h, comma.split(subject), "count" + tag')?
       h.assert_eq[USize](count, parts.size(), "count" + tag')
       var idx: USize = 0
       while idx < count do
@@ -1446,7 +1767,7 @@ class \nodoc\ iso _TestSplitAllocations is UnitTest
   Verifies via a PCRE2 custom allocator that `Regex.split` performs zero
   allocations when `offset >= subject.size()`, allocates O(1) match data
   blocks regardless of match count, frees every block before returning, and
-  raises an error if match data allocation fails.
+  returns `RegexEngineError` if match data allocation fails.
   """
   fun name(): String => "regex/Regex.split/allocations"
 
@@ -1478,45 +1799,63 @@ class \nodoc\ iso _TestSplitAllocations is UnitTest
       let r = Regex._create_with_ccontext(",", jit, cctx)?
       _CheckJit(h, r, jit)
 
-      // Empty subject and past-end offset allocate no match data.
       stats.reset()
-      h.assert_array_eq[String](Array[String], r.split("")?, "empty" + tag')
+      h.assert_array_eq[String](
+        Array[String],
+        _ExpectSplit(h, r.split(""), "empty" + tag')?,
+        "empty" + tag')
       h.assert_eq[USize](0, stats.allocs, "empty allocs" + tag')
       h.assert_eq[USize](0, stats.frees, "empty frees" + tag')
 
       stats.reset()
       h.assert_array_eq[String](
-        Array[String], r.split("a,b", 5)?, "past end" + tag')
+        Array[String],
+        _ExpectSplit(h, r.split("a,b", 3), "at end" + tag')?,
+        "at end" + tag')
+      h.assert_eq[USize](0, stats.allocs, "at end allocs" + tag')
+      h.assert_eq[USize](0, stats.frees, "at end frees" + tag')
+
+      stats.reset()
+      h.assert_true(r.split("a,b", 4) is RegexInvalidOffset, "size+1" + tag')
+      h.assert_eq[USize](0, stats.allocs, "size+1 allocs" + tag')
+      h.assert_eq[USize](0, stats.frees, "size+1 frees" + tag')
+
+      stats.reset()
+      h.assert_true(r.split("a,b", 5) is RegexInvalidOffset, "past end" + tag')
       h.assert_eq[USize](0, stats.allocs, "past end allocs" + tag')
       h.assert_eq[USize](0, stats.frees, "past end frees" + tag')
 
       // One match vs 50 matches perform the same O(1) allocation count and
       // free every allocation before split returns.
       stats.reset()
-      h.assert_array_eq[String](["a"; "b"], r.split("a,b")?, "one" + tag')
+      h.assert_array_eq[String](
+        ["a"; "b"],
+        _ExpectSplit(h, r.split("a,b"), "one" + tag')?,
+        "one" + tag')
       let one_allocs = stats.allocs
       h.assert_true(one_allocs > 0, "one allocs > 0" + tag')
       h.assert_eq[USize](one_allocs, stats.frees, "one freed" + tag')
 
       let fifty_tail: String = ("a," * 50) + "z"
       stats.reset()
-      let parts_tail: Array[String] val = r.split(fifty_tail)?
+      let parts_tail: Array[String] val =
+        _ExpectSplit(h, r.split(fifty_tail), "fifty tail" + tag')?
       h.assert_eq[USize](51, parts_tail.size(), "fifty tail count" + tag')
       h.assert_eq[USize](one_allocs, stats.allocs, "fifty tail O(1)" + tag')
       h.assert_eq[USize](stats.allocs, stats.frees, "fifty tail freed" + tag')
 
       let fifty_end: String = "a," * 50
       stats.reset()
-      let parts_end: Array[String] val = r.split(fifty_end)?
+      let parts_end: Array[String] val =
+        _ExpectSplit(h, r.split(fifty_end), "fifty end" + tag')?
       h.assert_eq[USize](50, parts_end.size(), "fifty end count" + tag')
       h.assert_eq[USize](one_allocs, stats.allocs, "fifty end O(1)" + tag')
       h.assert_eq[USize](stats.allocs, stats.frees, "fifty end freed" + tag')
 
-      // Allocation failure raises an error in both split and apply.
       stats.reset()
       stats.fail = true
-      h.assert_error({() ? => r.split("a,b")? }, "split oom" + tag')
-      h.assert_error({() ? => r("a,b")? }, "apply oom" + tag')
+      h.assert_true(r.split("a,b") is RegexEngineError, "split oom" + tag')
+      h.assert_true(r("a,b") is RegexEngineError, "apply oom" + tag')
       stats.fail = false
 
       r.dispose()
@@ -1562,14 +1901,22 @@ class \nodoc\ iso _TestNeverBackslashC is UnitTest
 
       let escaped = Regex("\\\\C", jit)?
       _CheckJit(h, escaped, jit)
-      h.assert_true(escaped == "\\C", "escaped matches literal" + tag')
-      h.assert_false(escaped == "é", "escaped rejects utf8" + tag')
+      h.assert_true(
+        _ExpectBool(h, escaped.has_match("\\C"), "escaped" + tag')?,
+        "escaped matches literal" + tag')
+      h.assert_false(
+        _ExpectBool(h, escaped.has_match("é"), "escaped utf8" + tag')?,
+        "escaped rejects utf8" + tag')
       escaped.dispose()
 
       let quoted = Regex("\\Q\\C\\E", jit)?
       _CheckJit(h, quoted, jit)
-      h.assert_true(quoted == "\\C", "quoted matches literal" + tag')
-      h.assert_false(quoted == "é", "quoted rejects utf8" + tag')
+      h.assert_true(
+        _ExpectBool(h, quoted.has_match("\\C"), "quoted" + tag')?,
+        "quoted matches literal" + tag')
+      h.assert_false(
+        _ExpectBool(h, quoted.has_match("é"), "quoted utf8" + tag')?,
+        "quoted rejects utf8" + tag')
       quoted.dispose()
     end
 
@@ -1592,12 +1939,14 @@ class \nodoc\ iso _TestNoJitVerb is UnitTest
 
       let r = Regex("(*NO_JIT)a", jit)?
       h.assert_false(r._jit_active(), "no-jit active" + tag')
-      h.assert_true(r == "a", "eq match" + tag')
-      h.assert_false(r == "b", "eq no match" + tag')
-      h.assert_false(r != "a", "ne match" + tag')
-      h.assert_true(r != "b", "ne no match" + tag')
+      h.assert_true(
+        _ExpectBool(h, r.has_match("a"), "has_match" + tag')?,
+        "has_match match" + tag')
+      h.assert_false(
+        _ExpectBool(h, r.has_match("b"), "has_match no" + tag')?,
+        "has_match no match" + tag')
 
-      let m = r("ba")?
+      let m = _ExpectMatch(h, r("ba"), "apply" + tag')?
       h.assert_eq[String]("a", m(0)?, "apply text" + tag')
       h.assert_eq[USize](1, m.start_pos(), "apply pos" + tag')
       m.dispose()
@@ -1607,19 +1956,26 @@ class \nodoc\ iso _TestNoJitVerb is UnitTest
         _Iterate(h, r.matches("aba"), "aba", "matches" + tag')?,
         "matches" + tag')
       h.assert_array_eq[String](
-        ["x"; "y"; "z"], r.split("xayaz")?, "split" + tag')
-      let replaced = r.replace("aba", "x" where global = true)?
+        ["x"; "y"; "z"],
+        _ExpectSplit(h, r.split("xayaz"), "split" + tag')?,
+        "split" + tag')
+      let replaced =
+        _ExpectReplace(
+          h, r.replace("aba", "x" where global = true), "replace" + tag')?
       h.assert_eq[String]("xbx", consume replaced, "replace" + tag')
       r.dispose()
 
       let caseless = Regex("(*NO_JIT)a", jit where options = [RegexCaseless])?
       h.assert_false(caseless._jit_active(), "caseless jit" + tag')
-      h.assert_true(caseless == "A", "caseless match" + tag')
+      h.assert_true(
+        _ExpectBool(h, caseless.has_match("A"), "caseless" + tag')?,
+        "caseless match" + tag')
       caseless.dispose()
 
       let bsk = Regex._create_allow_lookaround_bsk("(*NO_JIT)(?=ab\\K)", jit)?
       h.assert_false(bsk._jit_active(), "bsk jit" + tag')
-      h.assert_true(bsk == "ab", "bsk match" + tag')
+      h.assert_true(
+        _ExpectBool(h, bsk.has_match("ab"), "bsk" + tag')?, "bsk match" + tag')
       bsk.dispose()
     end
 
@@ -1630,7 +1986,9 @@ class \nodoc\ iso _TestNoJitVerb is UnitTest
         let tag': String = " jit=" + jit.string()
         let rc = Regex._create_with_ccontext("(*NO_JIT)a", jit, cctx)?
         h.assert_false(rc._jit_active(), "ccontext jit" + tag')
-        h.assert_true(rc == "a", "ccontext match" + tag')
+        h.assert_true(
+          _ExpectBool(h, rc.has_match("a"), "ccontext" + tag')?,
+          "ccontext match" + tag')
         rc.dispose()
       end
     else
@@ -1641,10 +1999,11 @@ class \nodoc\ iso _TestNoJitVerb is UnitTest
 
 class \nodoc\ iso _TestInvalidUtf8AndOffset is UnitTest
   """
-  JIT and interpreter matching reject the same invalid UTF-8 subjects,
-  out-of-range offsets, and mid-character offsets. `MatchIterator` and
-  `Regex.split` match valid suffixes past an invalid prefix unless a lookbehind
-  reads an invalid byte, and complete on 10,000 matches.
+  JIT and interpreter matching report the same `RegexInvalidUtf8` and
+  `RegexInvalidOffset` errors on invalid UTF-8 subjects, out-of-range offsets,
+  and mid-character offsets. `MatchIterator` and `Regex.split` match valid
+  suffixes past an invalid prefix unless a lookbehind reads an invalid byte,
+  and complete on 10,000 matches.
   """
   fun name(): String => "regex/Regex/invalid-utf8-and-offset"
 
@@ -1660,7 +2019,6 @@ class \nodoc\ iso _TestInvalidUtf8AndOffset is UnitTest
     let bad_prefix2 =
       String.from_array(
         recover val [as U8: 0xFF; 'x'; 'a'; ','; 'b'; ','; 'c'] end)
-    let mid_tail = String.from_array(recover val [as U8: 0xA9; 'a'] end)
     let huge: USize = USize.max_value() / 2
     let many: String = "a," * 10_000
 
@@ -1669,96 +2027,109 @@ class \nodoc\ iso _TestInvalidUtf8AndOffset is UnitTest
 
       let ra = Regex("a", jit)?
       _CheckJit(h, ra, jit)
-      h.assert_false(ra == bad_ff_a_bytes, "eq invalid utf8" + tag')
-      h.assert_true(ra != bad_ff_a_bytes, "ne invalid utf8" + tag')
-      h.assert_error(
-        {() ? => ra(bad_ff_a_bytes)? }, "apply invalid utf8" + tag')
-      let bad_ff_matches =
-        _Iterate(h, ra.matches(bad_ff_a), bad_ff_a, "matches bad" + tag')?
-      h.assert_eq[USize](
-        0, bad_ff_matches.size(), "matches invalid utf8" + tag')
-      h.assert_array_eq[String](
-        [bad_ff_a], ra.split(bad_ff_a)?, "split invalid utf8" + tag')
+      h.assert_true(
+        ra.has_match(bad_ff_a_bytes) is RegexInvalidUtf8,
+        "has_match invalid utf8" + tag')
+      h.assert_true(
+        ra(bad_ff_a_bytes) is RegexInvalidUtf8, "apply invalid utf8" + tag')
+      _AssertIterErr(
+        h,
+        ra.matches(bad_ff_a),
+        RegexInvalidUtf8,
+        "matches invalid utf8" + tag')?
+      h.assert_true(
+        ra.split(bad_ff_a) is RegexInvalidUtf8, "split invalid utf8" + tag')
 
-      h.assert_error({() ? => ra("ab", 3)? }, "apply past end" + tag')
-      let past_matches =
-        _Iterate(h, MatchIterator(ra, "ab", 100), "ab", "iter past" + tag')?
-      h.assert_eq[USize](0, past_matches.size(), "iter past end" + tag')
-      h.assert_array_eq[String](
-        Array[String], ra.split("ab", 100)?, "split past end" + tag')
+      h.assert_true(ra("ab", 3) is RegexInvalidOffset, "apply past end" + tag')
+      _AssertIterErr(
+        h, ra.matches("ab", 100), RegexInvalidOffset, "iter past end" + tag')?
+      h.assert_true(
+        ra.split("ab", 100) is RegexInvalidOffset, "split past end" + tag')
 
-      h.assert_error({() ? => ra("éa", 1)? }, "apply mid char" + tag')
-      let mid_matches =
-        _Iterate(h, MatchIterator(ra, "éa", 1), "éa", "iter mid" + tag')?
-      h.assert_eq[USize](0, mid_matches.size(), "iter mid char" + tag')
-      h.assert_array_eq[String](
-        [mid_tail], ra.split("éa", 1)?, "split mid char" + tag')
+      h.assert_true(ra("éa", 1) is RegexInvalidOffset, "apply mid char" + tag')
+      _AssertIterErr(
+        h, ra.matches("éa", 1), RegexInvalidOffset, "iter mid char" + tag')?
+      h.assert_true(
+        ra.split("éa", 1) is RegexInvalidOffset, "split mid char" + tag')
       ra.dispose()
 
       let rempty = Regex("", jit)?
       _CheckJit(h, rempty, jit)
-      let at_end = rempty("ab", 2)?
+      let at_end =
+        _ExpectMatch(h, rempty("ab", 2), "empty apply at size" + tag')?
       h.assert_eq[USize](2, at_end.start_pos(), "empty apply at size" + tag')
       at_end.dispose()
       let empty_at_end =
-        _Iterate(h, MatchIterator(rempty, "ab", 2), "ab", "empty end" + tag')?
+        _Iterate(h, rempty.matches("ab", 2), "ab", "empty end" + tag')?
       h.assert_array_eq[String](
         ["2,2"], empty_at_end, "empty iter at size" + tag')
-      h.assert_error({() ? => rempty("ab", 3)? }, "empty apply size+1" + tag')
-      h.assert_error({() ? => rempty("ab", 100)? }, "empty apply 100" + tag')
-      let empty_past =
-        _Iterate(h, MatchIterator(rempty, "ab", 3), "ab", "empty +1" + tag')?
-      h.assert_eq[USize](0, empty_past.size(), "empty iter size+1" + tag')
-      let empty_100 =
-        _Iterate(h, MatchIterator(rempty, "ab", 100), "ab", "empty 100" + tag')?
-      h.assert_eq[USize](0, empty_100.size(), "empty iter 100" + tag')
+      h.assert_true(
+        rempty("ab", 3) is RegexInvalidOffset, "empty apply size+1" + tag')
+      h.assert_true(
+        rempty("ab", 100) is RegexInvalidOffset, "empty apply 100" + tag')
+      _AssertIterErr(
+        h,
+        rempty.matches("ab", 3),
+        RegexInvalidOffset,
+        "empty iter size+1" + tag')?
+      _AssertIterErr(
+        h,
+        rempty.matches("ab", 100),
+        RegexInvalidOffset,
+        "empty iter 100" + tag')?
       rempty.dispose()
 
       for p in ["(*UCP)\\w"; "\\X"].values() do
         let ru = Regex(p, jit)?
         _CheckJit(h, ru, jit)
         let what: String = p + tag'
-        h.assert_false(ru == bad_f0_bytes, "eq f0 " + what)
-        h.assert_error({() ? => ru(bad_f0_bytes)? }, "apply f0 " + what)
-        let f0_matches =
-          _Iterate(h, ru.matches(bad_f0), bad_f0, "matches f0 " + what)?
-        h.assert_eq[USize](0, f0_matches.size(), "matches f0 " + what)
-        h.assert_array_eq[String](
-          [bad_f0], ru.split(bad_f0)?, "split f0 " + what)
+        h.assert_true(
+          ru.has_match(bad_f0_bytes) is RegexInvalidUtf8,
+          "has_match f0 " + what)
+        h.assert_true(ru(bad_f0_bytes) is RegexInvalidUtf8, "apply f0 " + what)
+        _AssertIterErr(
+          h, ru.matches(bad_f0), RegexInvalidUtf8, "matches f0 " + what)?
+        h.assert_true(ru.split(bad_f0) is RegexInvalidUtf8, "split f0 " + what)
         ru.dispose()
       end
 
       let rlb = Regex("(?<=.)", jit)?
       _CheckJit(h, rlb, jit)
-      h.assert_error({() ? => rlb("ab", huge)? }, "apply huge offset" + tag')
-      let huge_matches =
-        _Iterate(h, MatchIterator(rlb, "ab", huge), "ab", "iter huge" + tag')?
-      h.assert_eq[USize](0, huge_matches.size(), "iter huge offset" + tag')
+      h.assert_true(
+        rlb("ab", huge) is RegexInvalidOffset, "apply huge offset" + tag')
+      _AssertIterErr(
+        h,
+        rlb.matches("ab", huge),
+        RegexInvalidOffset,
+        "iter huge offset" + tag')?
       rlb.dispose()
 
       let comma = Regex(",", jit)?
       _CheckJit(h, comma, jit)
-      let tail_matches =
-        _Iterate(h, comma.matches(bad_tail), bad_tail, "matches tail" + tag')?
-      h.assert_eq[USize](0, tail_matches.size(), "matches invalid tail" + tag')
-      h.assert_array_eq[String](
-        [bad_tail], comma.split(bad_tail)?, "split invalid tail" + tag')
+      _AssertIterErr(
+        h,
+        comma.matches(bad_tail),
+        RegexInvalidUtf8,
+        "matches invalid tail" + tag')?
+      h.assert_true(
+        comma.split(bad_tail) is RegexInvalidUtf8, "split invalid tail" + tag')
       h.assert_array_eq[String](
         ["a"; "b"; "c"],
-        comma.split(bad_prefix, 1)?,
+        _ExpectSplit(h, comma.split(bad_prefix, 1), "valid suffix" + tag')?,
         "split valid suffix" + tag')
 
       // Exercises multi-match iteration at scale without wall-clock assertions.
       let it_many = comma.matches(many)
       var count: USize = 0
       while it_many.has_next() do
-        let m = it_many.next()?
+        let m = _ExpectIterMatch(h, it_many.next()?, "many" + tag')?
         h.assert_eq[USize]((count * 2) + 1, m.start_pos(), "many pos" + tag')
         m.dispose()
         count = count + 1
       end
       h.assert_eq[USize](10_000, count, "many matches" + tag')
-      let parts: Array[String] val = comma.split(many)?
+      let parts: Array[String] val =
+        _ExpectSplit(h, comma.split(many), "many split" + tag')?
       h.assert_eq[USize](10_000, parts.size(), "many split" + tag')
       for part in parts.values() do
         h.assert_eq[String]("a", part, "many piece" + tag')
@@ -1767,39 +2138,86 @@ class \nodoc\ iso _TestInvalidUtf8AndOffset is UnitTest
 
       let ralpha = Regex("[a-z]", jit)?
       _CheckJit(h, ralpha, jit)
+      h.assert_true(
+        _ExpectBool(h, ralpha.has_match(bad_prefix, 1), "hm suffix" + tag')?,
+        "hm suffix" + tag')
       let suffix_matches =
         _Iterate(
-          h, MatchIterator(ralpha, bad_prefix, 1), bad_prefix, "suffix" + tag')?
+          h, ralpha.matches(bad_prefix, 1), bad_prefix, "suffix" + tag')?
       h.assert_array_eq[String](
         ["1,2"; "3,4"; "5,6"], suffix_matches, "iter valid suffix" + tag')
+      let rep_suf_s =
+        _ExpectReplace(
+          h, ralpha.replace(bad_prefix, "X", 1), "rep suffix s" + tag')?
+      h.assert_array_eq[U8](
+        [as U8: 0xFF; 'X'; ','; 'b'; ','; 'c'],
+        (consume rep_suf_s).array(),
+        "rep suffix s" + tag')
+      let rep_suf_g =
+        _ExpectReplace(
+          h,
+          ralpha.replace(bad_prefix, "X", 1 where global = true),
+          "rep suffix g" + tag')?
+      h.assert_array_eq[U8](
+        [as U8: 0xFF; 'X'; ','; 'X'; ','; 'X'],
+        (consume rep_suf_g).array(),
+        "rep suffix g" + tag')
       ralpha.dispose()
 
       let rlb_ab = Regex("(?<=.)[ab]", jit)?
       _CheckJit(h, rlb_ab, jit)
-      h.assert_error(
-        {() ? => rlb_ab(bad_prefix, 1)? }, "lb reaches invalid apply" + tag')
-      let lb_bad_matches =
-        _Iterate(
-          h, MatchIterator(rlb_ab, bad_prefix, 1), bad_prefix, "lb bad" + tag')?
-      h.assert_eq[USize](
-        0, lb_bad_matches.size(), "lb reaches invalid iter" + tag')
-      h.assert_array_eq[String](
-        ["a,b,c"], rlb_ab.split(bad_prefix, 1)?, "lb bad split" + tag')
+      h.assert_true(
+        rlb_ab.has_match(bad_prefix, 1) is RegexInvalidUtf8,
+        "lb reaches invalid has_match" + tag')
+      h.assert_true(
+        rlb_ab(bad_prefix, 1) is RegexInvalidUtf8,
+        "lb reaches invalid apply" + tag')
+      _AssertIterErr(
+        h,
+        rlb_ab.matches(bad_prefix, 1),
+        RegexInvalidUtf8,
+        "lb reaches invalid iter" + tag')?
+      h.assert_true(
+        rlb_ab.split(bad_prefix, 1) is RegexInvalidUtf8,
+        "lb bad split" + tag')
+      h.assert_true(
+        rlb_ab.replace(bad_prefix, "X", 1) is RegexInvalidUtf8,
+        "lb bad replace single" + tag')
+      h.assert_true(
+        rlb_ab.replace(bad_prefix, "X", 1 where global = true) is
+          RegexInvalidUtf8,
+        "lb bad replace global" + tag')
+      h.assert_true(
+        _ExpectBool(h, rlb_ab.has_match(bad_prefix2, 2), "lb ok hm" + tag')?,
+        "lb ok hm" + tag')
       let lb_ok_matches =
         _Iterate(
-          h,
-          MatchIterator(rlb_ab, bad_prefix2, 2),
-          bad_prefix2,
-          "lb ok" + tag')?
+          h, rlb_ab.matches(bad_prefix2, 2), bad_prefix2, "lb ok" + tag')?
       h.assert_array_eq[String](
         ["2,3"; "4,5"], lb_ok_matches, "lb skips invalid iter" + tag')
+      let lb_rep_s =
+        _ExpectReplace(
+          h, rlb_ab.replace(bad_prefix2, "X", 2), "lb ok rep s" + tag')?
+      h.assert_array_eq[U8](
+        [as U8: 0xFF; 'x'; 'X'; ','; 'b'; ','; 'c'],
+        (consume lb_rep_s).array(),
+        "lb ok rep s" + tag')
+      let lb_rep_g =
+        _ExpectReplace(
+          h,
+          rlb_ab.replace(bad_prefix2, "X", 2 where global = true),
+          "lb ok rep g" + tag')?
+      h.assert_array_eq[U8](
+        [as U8: 0xFF; 'x'; 'X'; ','; 'X'; ','; 'c'],
+        (consume lb_rep_g).array(),
+        "lb ok rep g" + tag')
       rlb_ab.dispose()
 
       let rlb_comma = Regex("(?<=.),", jit)?
       _CheckJit(h, rlb_comma, jit)
       h.assert_array_eq[String](
         ["a"; "b"; "c"],
-        rlb_comma.split(bad_prefix2, 2)?,
+        _ExpectSplit(h, rlb_comma.split(bad_prefix2, 2), "lb ok split" + tag')?,
         "lb ok split" + tag')
       rlb_comma.dispose()
     end
@@ -1870,10 +2288,11 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
 
       let r = Regex("(a|b)*c", jit)?
       _CheckJit(h, r, jit)
-      h.assert_true(r == subj, "eq match" + tag')
-      h.assert_false(r != subj, "ne match" + tag')
+      h.assert_true(
+        _ExpectBool(h, r.has_match(subj), "has_match" + tag')?,
+        "has_match match" + tag')
 
-      let m = r(subj)?
+      let m = _ExpectMatch(h, r(subj), "apply" + tag')?
       h.assert_eq[String](subj, m(0)?, "apply whole" + tag')
       h.assert_eq[String]("a", m(1)?, "apply group 1" + tag')
       m.dispose()
@@ -1882,21 +2301,37 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
       h.assert_array_eq[String](
         ["0,1601"; "1601,3202"], two_matches, "matches" + tag')
       h.assert_array_eq[String](
-        ["x"; "y"; "z"], r.split(delimited)?, "split" + tag')
+        ["x"; "y"; "z"],
+        _ExpectSplit(h, r.split(delimited), "split" + tag')?,
+        "split" + tag')
 
-      let shrunk = r.replace(subj, "X")?
+      let shrunk =
+        _ExpectReplace(h, r.replace(subj, "X"), "replace shrink" + tag')?
       h.assert_eq[String]("X", consume shrunk, "replace shrink" + tag')
-      let expanded = r.replace(subj, expand_val)?
+      let expanded =
+        _ExpectReplace(
+          h, r.replace(subj, expand_val), "replace expand" + tag')?
       h.assert_eq[String](expand_val, consume expanded, "replace expand" + tag')
-      let global_shrunk = r.replace(two, "X" where global = true)?
+      let global_shrunk =
+        _ExpectReplace(
+          h, r.replace(two, "X" where global = true), "replace global" + tag')?
       h.assert_eq[String]("XX", consume global_shrunk, "replace global" + tag')
-      let global_self = r.replace(subj, "$0" where global = true)?
+      let global_self =
+        _ExpectReplace(
+          h, r.replace(subj, "$0" where global = true), "replace $0" + tag')?
       h.assert_eq[String](subj, consume global_self, "replace $0" + tag')
-      let match_then_nomatch = r.replace("c" + bad, "X" where global = true)?
+      let match_then_nomatch =
+        _ExpectReplace(
+          h,
+          r.replace("c" + bad, "X" where global = true),
+          "replace match+nomatch" + tag')?
       h.assert_eq[String](
         "X" + bad, consume match_then_nomatch, "replace match+nomatch" + tag')
       let grow_then_limit =
-        r.replace("c" + subj, expand_val where global = true)?
+        _ExpectReplace(
+          h,
+          r.replace("c" + subj, expand_val where global = true),
+          "replace grow then limit" + tag')?
       h.assert_eq[String](
         expand_two, consume grow_then_limit, "replace grow then limit" + tag')
       r.dispose()
@@ -1909,33 +2344,45 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
         ["0,0"; "0,1601"; "1601,1601"], null_matches, "nullable matches" + tag')
       h.assert_array_eq[String](
         ["x"; "y"],
-        nullable.split(nullable_split_subj)?,
+        _ExpectSplit(
+          h, nullable.split(nullable_split_subj), "nullable split" + tag')?,
         "nullable split" + tag')
-      let null_replaced = nullable.replace(subj, "X" where global = true)?
+      let null_replaced =
+        _ExpectReplace(
+          h,
+          nullable.replace(subj, "X" where global = true),
+          "nullable repl" + tag')?
       h.assert_eq[String]("XXX", consume null_replaced, "nullable repl" + tag')
       nullable.dispose()
 
       let nomatch = Regex("^(a|b)*$", jit)?
       _CheckJit(h, nomatch, jit)
-      h.assert_true(nomatch == a1600, "nomatch control" + tag')
-      h.assert_false(nomatch == bad, "nomatch eq" + tag')
-      h.assert_true(nomatch != bad, "nomatch ne" + tag')
-      h.assert_error({() ? => nomatch(bad)? }, "nomatch apply" + tag')
+      h.assert_true(
+        _ExpectBool(h, nomatch.has_match(a1600), "nomatch control" + tag')?,
+        "nomatch control" + tag')
+      h.assert_false(
+        _ExpectBool(h, nomatch.has_match(bad), "nomatch has_match" + tag')?,
+        "nomatch has_match" + tag')
+      h.assert_true(nomatch(bad) is RegexNoMatch, "nomatch apply" + tag')
       let no_matches =
         _Iterate(h, nomatch.matches(bad), bad, "nomatch matches" + tag')?
       h.assert_eq[USize](0, no_matches.size(), "nomatch matches" + tag')
       h.assert_array_eq[String](
-        [bad], nomatch.split(bad)?, "nomatch split" + tag')
-      h.assert_error(
-        {() ? => nomatch.replace(bad, "X")? }, "nomatch replace" + tag')
-      h.assert_error(
-        {() ? => nomatch.replace(bad, "X" where global = true)? },
+        [bad],
+        _ExpectSplit(h, nomatch.split(bad), "nomatch split" + tag')?,
+        "nomatch split" + tag')
+      h.assert_true(
+        nomatch.replace(bad, "X") is RegexNoMatch, "nomatch replace" + tag')
+      h.assert_true(
+        nomatch.replace(bad, "X" where global = true) is RegexNoMatch,
         "nomatch global replace" + tag')
       nomatch.dispose()
 
       let words = Regex("^(\\w+\\s?)*$", jit)?
       _CheckJit(h, words, jit)
-      h.assert_true(words == words_text, "words match" + tag')
+      h.assert_true(
+        _ExpectBool(h, words.has_match(words_text), "words match" + tag')?,
+        "words match" + tag')
       words.dispose()
     end
 
@@ -1962,17 +2409,22 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
   fun _oracle_replace(r: Regex box, subject: String): String =>
     let it = r.matches(subject)
     if not it.has_next() then
-      return "error"
+      return "nomatch"
     end
     let out = recover trn String(subject.size()) end
     var copy_from: USize = 0
-    for m in it do
-      let start = m.start_pos()
-      let finish = m.end_pos_exclusive()
-      m.dispose()
-      out.append(subject, copy_from, start - copy_from)
-      out.append("X")
-      copy_from = finish
+    for item in it do
+      match \exhaustive\ item
+      | let m: Match =>
+        let start = m.start_pos()
+        let finish = m.end_pos_exclusive()
+        m.dispose()
+        out.append(subject, copy_from, start - copy_from)
+        out.append("X")
+        copy_from = finish
+      | let err: RegexMatchError =>
+        return _ErrorTag(err)
+      end
     end
     out.append(subject, copy_from, subject.size() - copy_from)
     consume out
@@ -1988,8 +2440,9 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
   =>
     let r = Regex(pattern, jit, options)?
     _CheckJit(h, r, jit)
-    let got = r.replace(subject, "X" where global = true)?
     let msg: String = pattern + " / " + subject + " jit=" + jit.string()
+    let got =
+      _ExpectReplace(h, r.replace(subject, "X" where global = true), msg)?
     h.assert_eq[String](expected, consume got, msg)
     r.dispose()
 
@@ -2003,21 +2456,46 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
     label': String)
     ?
   =>
+    let code = _Compile(pattern, 0)
+    h.assert_false(code.is_null(), "probe compile " + label')
+    let probe_buf = String(128)
+    var probe_len = probe_buf.space()
+    let probe_rc =
+      @pcre2_substitute_8(
+        code,
+        subject.cpointer(),
+        subject.size(),
+        0,
+        0,
+        Pointer[_Match],
+        Pointer[U8],
+        replacement.cpointer(),
+        replacement.size(),
+        probe_buf.cpointer(),
+        addressof probe_len)
+    @pcre2_code_free_8(code)
+    let supported = probe_rc > 0
+
     let r = Regex(pattern, jit)?
     _CheckJit(h, r, jit)
-    let supported =
-      try
-        r.replace(subject, replacement)?
-        true
-      else
-        false
-      end
     if supported then
-      let got = r.replace(subject, replacement where global = true)?
+      probe_buf.truncate(probe_len)
+      let got_single =
+        _ExpectReplace(
+          h, r.replace(subject, replacement), label' + " single")?
+      h.assert_eq[String](
+        probe_buf.clone(), consume got_single, label' + " single")
+      let got =
+        _ExpectReplace(
+          h, r.replace(subject, replacement where global = true), label')?
       h.assert_eq[String](expected_global, consume got, label')
     else
-      h.assert_error(
-        {() ? => r.replace(subject, replacement where global = true)? },
+      h.assert_true(
+        r.replace(subject, replacement) is RegexInvalidReplacement,
+        label' + " single unsupported")
+      h.assert_true(
+        r.replace(subject, replacement where global = true) is
+          RegexInvalidReplacement,
         label' + " unsupported")
     end
     r.dispose()
@@ -2049,10 +2527,17 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
       let r_word = Regex("(?<w>[a-z]+)", jit)?
       _CheckJit(h, r_word, jit)
       let expanded =
-        r_word.replace("hi yo", "[$1:${w}:$$:$0]" where global = true)?
+        _ExpectReplace(
+          h,
+          r_word.replace("hi yo", "[$1:${w}:$$:$0]" where global = true),
+          "backrefs" + tag')?
       h.assert_eq[String](
         "[hi:hi:$:hi] [yo:yo:$:yo]", consume expanded, "backrefs" + tag')
-      let emptied = r_word.replace("hi yo", "" where global = true)?
+      let emptied =
+        _ExpectReplace(
+          h,
+          r_word.replace("hi yo", "" where global = true),
+          "empty repl" + tag')?
       h.assert_eq[String](" ", consume emptied, "empty repl" + tag')
 
       let s64: String = "a" * 64
@@ -2062,32 +2547,55 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
       let s130: String = "e" * 130
       let r_lit = Regex("x", jit)?
       _CheckJit(h, r_lit, jit)
-      let lit64 = r_lit.replace("x,x", s64 where global = true)?
+      let lit64 =
+        _ExpectReplace(
+          h, r_lit.replace("x,x", s64 where global = true), "lit64" + tag')?
       h.assert_eq[String](s64 + "," + s64, consume lit64, "lit64" + tag')
-      let lit100 = r_lit.replace("x,x", s100 where global = true)?
+      let lit100 =
+        _ExpectReplace(
+          h, r_lit.replace("x,x", s100 where global = true), "lit100" + tag')?
       h.assert_eq[String](s100 + "," + s100, consume lit100, "lit100" + tag')
       r_lit.dispose()
 
       let r_cap = Regex("([a-z]+)", jit)?
       _CheckJit(h, r_cap, jit)
-      let exp64 = r_cap.replace(s64, "$1" where global = true)?
+      let exp64 =
+        _ExpectReplace(
+          h, r_cap.replace(s64, "$1" where global = true), "exp64" + tag')?
       h.assert_eq[String](s64, consume exp64, "exp64" + tag')
       let exp_grow =
-        r_cap.replace(s70 + "," + s127, "$1" where global = true)?
+        _ExpectReplace(
+          h,
+          r_cap.replace(s70 + "," + s127, "$1" where global = true),
+          "exp127" + tag')?
       h.assert_eq[String](s70 + "," + s127, consume exp_grow, "exp127" + tag')
       let exp_grow2 =
-        r_cap.replace(s70 + "," + s130, "$1" where global = true)?
+        _ExpectReplace(
+          h,
+          r_cap.replace(s70 + "," + s130, "$1" where global = true),
+          "exp130" + tag')?
       h.assert_eq[String](s70 + "," + s130, consume exp_grow2, "exp130" + tag')
       let exp_shrink =
-        r_cap.replace(s127 + ",z", "$1" where global = true)?
+        _ExpectReplace(
+          h,
+          r_cap.replace(s127 + ",z", "$1" where global = true),
+          "shrink" + tag')?
       h.assert_eq[String](s127 + ",z", consume exp_shrink, "shrink" + tag')
-      let exp300 = r_cap.replace(s100, "$1$1$1" where global = true)?
+      let exp300 =
+        _ExpectReplace(
+          h,
+          r_cap.replace(s100, "$1$1$1" where global = true),
+          "exp300" + tag')?
       h.assert_eq[String](s100 + s100 + s100, consume exp300, "exp300" + tag')
       r_cap.dispose()
 
       let r_shrink0 = Regex("(a*)b", jit)?
       _CheckJit(h, r_shrink0, jit)
-      let shrink0 = r_shrink0.replace("aaab,b", "$1" where global = true)?
+      let shrink0 =
+        _ExpectReplace(
+          h,
+          r_shrink0.replace("aaab,b", "$1" where global = true),
+          "shrink to empty" + tag')?
       h.assert_eq[String]("aaa,", consume shrink0, "shrink to empty" + tag')
       r_shrink0.dispose()
 
@@ -2111,55 +2619,74 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
 
       let r_unset = Regex("a|(b)", jit)?
       _CheckJit(h, r_unset, jit)
-      h.assert_error(
-        {() ? => r_unset.replace("a", "$1" where global = true)? },
+      h.assert_true(
+        r_unset.replace("a", "$1" where global = true) is
+          RegexInvalidReplacement,
         "unset cap 1st" + tag')
-      h.assert_error(
-        {() ? => r_unset.replace("ba", "$1" where global = true)? },
+      h.assert_true(
+        r_unset.replace("ba", "$1" where global = true) is
+          RegexInvalidReplacement,
         "unset cap 2nd" + tag')
       r_unset.dispose()
 
       let subj_arr: Array[U8] val = "hi yo".array()
       let got_arr =
-        r_word.replace[Array[U8] iso](subj_arr, "X" where global = true)?
-      h.assert_array_eq[U8](
-        "X X".array(), consume got_arr, "array out" + tag')
+        _ExpectReplaceBytes(
+          h,
+          r_word.replace[Array[U8] iso](subj_arr, "X" where global = true),
+          "array out" + tag')?
+      h.assert_array_eq[U8]("X X".array(), consume got_arr, "array out" + tag')
       r_word.dispose()
 
       let r_a = Regex("a", jit)?
       _CheckJit(h, r_a, jit)
-      let off2 = r_a.replace("aaa", "X", 2 where global = true)?
+      let off2 =
+        _ExpectReplace(
+          h,
+          r_a.replace("aaa", "X", 2 where global = true),
+          "offset 2" + tag')?
       h.assert_eq[String]("aaX", consume off2, "offset 2" + tag')
-      h.assert_error(
-        {() ? => r_a.replace("aaa", "X", 4 where global = true)? },
+      h.assert_true(
+        r_a.replace("aaa", "X", 4 where global = true) is RegexInvalidOffset,
         "offset 4" + tag')
-      h.assert_error(
-        {() ? => r_a.replace("éa", "X", 1 where global = true)? },
+      h.assert_true(
+        r_a.replace("éa", "X", 1 where global = true) is RegexInvalidOffset,
         "mid utf8 offset" + tag')
 
-      h.assert_error(
-        {() ? => r_a.replace("bbb", "X" where global = true)? },
+      h.assert_true(
+        r_a.replace("bbb", "X" where global = true) is RegexNoMatch,
         "nomatch" + tag')
-      h.assert_error(
-        {() ? => r_a.replace("a" + bad_utf8, "X" where global = true)? },
+      h.assert_true(
+        r_a.replace("a" + bad_utf8, "X") is RegexInvalidUtf8,
+        "bad subject utf8 tail single" + tag')
+      h.assert_true(
+        r_a.replace("a" + bad_utf8, "X" where global = true) is
+          RegexInvalidUtf8,
         "bad subject utf8 tail" + tag')
-      h.assert_error(
-        {() ? => r_a.replace(bad_utf8 + "a", "X" where global = true)? },
+      h.assert_true(
+        r_a.replace(bad_utf8 + "a", "X" where global = true) is
+          RegexInvalidUtf8,
         "bad subject utf8 head" + tag')
-      h.assert_error(
-        {() ? => r_a.replace("aaa", bad_utf8 where global = true)? },
+      h.assert_true(
+        r_a.replace("aaa", bad_utf8 where global = true) is
+          RegexInvalidReplacement,
         "bad value utf8" + tag')
-      h.assert_error(
-        {() ? => r_a.replace("aaa", "${bad" where global = true)? },
+      h.assert_true(
+        r_a.replace("aaa", "${bad" where global = true) is
+          RegexInvalidReplacement,
         "bad $ syntax" + tag')
       r_a.dispose()
-      h.assert_error(
-        {() ? => r_a.replace("aaa", "X" where global = true)? },
+      h.assert_true(
+        r_a.replace("aaa", "X" where global = true) is RegexDisposed,
         "disposed" + tag')
 
       let r_astar = Regex("a*", jit)?
       _CheckJit(h, r_astar, jit)
-      let off_end = r_astar.replace("aaa", "X", 3 where global = true)?
+      let off_end =
+        _ExpectReplace(
+          h,
+          r_astar.replace("aaa", "X", 3 where global = true),
+          "offset end" + tag')?
       h.assert_eq[String]("aaaX", consume off_end, "offset end" + tag')
       r_astar.dispose()
 
@@ -2167,31 +2694,42 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
       let r_lim = Regex("(*LIMIT_MATCH=10)x|(?:a+)+b", jit)?
       _CheckJit(h, r_lim, jit)
       let lim_subj = "x aaaaaaaaaaaaaaaac"
-      let single_ok = r_lim.replace(lim_subj, "X")?
+      let single_ok =
+        _ExpectReplace(h, r_lim.replace(lim_subj, "X"), "limit single" + tag')?
       h.assert_eq[String](
         "X aaaaaaaaaaaaaaaac", consume single_ok, "limit single" + tag')
-      h.assert_error(
-        {() ? => r_lim.replace(lim_subj, "X" where global = true)? },
+      h.assert_true(
+        r_lim.replace(lim_subj, "X" where global = true) is RegexLimitExceeded,
         "limit 2nd match" + tag')
       r_lim.dispose()
 
       let r_bsk_ok = Regex._create_allow_lookaround_bsk("(?=a\\Kb)a", jit)?
       _CheckJit(h, r_bsk_ok, jit)
-      let bsk_out = r_bsk_ok.replace("ab", "X" where global = true)?
+      let bsk_out =
+        _ExpectReplace(
+          h, r_bsk_ok.replace("ab", "X" where global = true), "bsk ok" + tag')?
       h.assert_eq[String]("aXb", consume bsk_out, "bsk ok" + tag')
       r_bsk_ok.dispose()
 
       let r_bsk_rev = Regex._create_allow_lookaround_bsk("(?=ab\\K)a", jit)?
       _CheckJit(h, r_bsk_rev, jit)
-      h.assert_error(
-        {() ? => r_bsk_rev.replace("ab", "X" where global = true)? },
+      h.assert_true(
+        r_bsk_rev.replace("ab", "X" where global = true) is RegexEngineError,
         "bsk start > end" + tag')
       r_bsk_rev.dispose()
 
+      let r_bsk_rev2 =
+        Regex._create_allow_lookaround_bsk("x|(?=ab\\K)a", jit)?
+      _CheckJit(h, r_bsk_rev2, jit)
+      h.assert_true(
+        r_bsk_rev2.replace("xab", "X" where global = true) is RegexEngineError,
+        "bsk 2nd start > end" + tag')
+      r_bsk_rev2.dispose()
+
       let r_bsk_lb = Regex._create_allow_lookaround_bsk("(?<=\\Ka)a", jit)?
       _CheckJit(h, r_bsk_lb, jit)
-      h.assert_error(
-        {() ? => r_bsk_lb.replace("aaa", "X" where global = true)? },
+      h.assert_true(
+        r_bsk_lb.replace("aaa", "X" where global = true) is RegexEngineError,
         "bsk start < copy_from" + tag')
       r_bsk_lb.dispose()
 
@@ -2204,11 +2742,11 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
         _CheckJit(h, ro, jit)
         for s in oracle_subjects.values() do
           let expected = _oracle_replace(ro, s)
-          let actual =
-            try
-              ro.replace(s, "X" where global = true)?
-            else
-              "error"
+          let actual: String =
+            match \exhaustive\ ro.replace(s, "X" where global = true)
+            | let out: String iso => consume out
+            | RegexNoMatch => "nomatch"
+            | let err: RegexReplaceError => _ErrorTag(err)
             end
           h.assert_eq[String](
             expected, actual, "oracle " + p + " / " + s + tag')
@@ -2247,33 +2785,43 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
           _CheckJit(h, ra, jit)
 
           stats.reset()
-          let one = ra.replace("a,b", ";" where global = true)?
+          let one =
+            _ExpectReplace(
+              h,
+              ra.replace("a,b", ";" where global = true),
+              "alloc one" + tag')?
           h.assert_eq[String]("a;b", consume one, "alloc one" + tag')
           let one_allocs = stats.allocs
           h.assert_true(one_allocs > 0, "alloc one > 0" + tag')
           h.assert_eq[USize](one_allocs, stats.frees, "alloc one freed" + tag')
 
           stats.reset()
-          let fifty = ra.replace("a," * 50, ";" where global = true)?
+          let fifty =
+            _ExpectReplace(
+              h,
+              ra.replace("a," * 50, ";" where global = true),
+              "alloc fifty" + tag')?
           h.assert_eq[String]("a;" * 50, consume fifty, "alloc fifty" + tag')
           h.assert_eq[USize](
             stats.allocs, stats.frees, "alloc fifty freed" + tag')
 
           stats.reset()
-          h.assert_error(
-            {() ? => ra.replace("no commas", ";" where global = true)? },
+          h.assert_true(
+            ra.replace("no commas", ";" where global = true) is RegexNoMatch,
             "alloc nomatch" + tag')
           h.assert_eq[USize](stats.allocs, stats.frees, "nomatch freed" + tag')
 
           stats.reset()
-          h.assert_error(
-            {() ? => ra.replace(bad_utf8 + ",", ";" where global = true)? },
+          h.assert_true(
+            ra.replace(bad_utf8 + ",", ";" where global = true) is
+              RegexInvalidUtf8,
             "alloc bad utf8" + tag')
           h.assert_eq[USize](stats.allocs, stats.frees, "bad utf8 freed" + tag')
 
           stats.reset()
-          h.assert_error(
-            {() ? => ra.replace("a,b", "${bad" where global = true)? },
+          h.assert_true(
+            ra.replace("a,b", "${bad" where global = true) is
+              RegexInvalidReplacement,
             "alloc bad repl" + tag')
           h.assert_eq[USize](stats.allocs, stats.frees, "bad repl freed" + tag')
 
@@ -2282,8 +2830,9 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
             stats.reset()
             stats.fail_at = fail_idx
             let oom_tag: String = "oom@" + fail_idx.string() + tag'
-            h.assert_error(
-              {() ? => ra.replace("a,b", ";" where global = true)? }, oom_tag)
+            h.assert_true(
+              ra.replace("a,b", ";" where global = true) is RegexEngineError,
+              oom_tag)
             stats.fail_at = None
             h.assert_eq[USize](stats.allocs, stats.frees, oom_tag + " freed")
             fail_idx = fail_idx + 1
@@ -2322,17 +2871,29 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
 
       let r_opt =
         Regex(escaped where options = [RegexAnchored; RegexEndAnchored])?
-      h.assert_true(r_opt == payload, "anchored match: " + payload)
-      h.assert_false(r_opt == "anything", "anchored reject anything")
-      h.assert_false(r_opt == (payload + "\n"), "anchored reject newline")
+      h.assert_true(
+        _ExpectBool(h, r_opt.has_match(payload), payload)?,
+        "anchored match: " + payload)
+      h.assert_false(
+        _ExpectBool(h, r_opt.has_match("anything"), payload)?,
+        "anchored reject anything")
+      h.assert_false(
+        _ExpectBool(h, r_opt.has_match(payload + "\n"), payload)?,
+        "anchored reject newline")
       r_opt.dispose()
 
       for jit in [true; false].values() do
         let r = Regex("\\A" + escaped + "\\z", jit)?
         _CheckJit(h, r, jit)
-        h.assert_true(r == payload, "jit match: " + payload)
-        h.assert_false(r == "anything", "jit reject anything")
-        h.assert_false(r == (payload + "\n"), "jit reject newline")
+        h.assert_true(
+          _ExpectBool(h, r.has_match(payload), payload)?,
+          "jit match: " + payload)
+        h.assert_false(
+          _ExpectBool(h, r.has_match("anything"), payload)?,
+          "jit reject anything")
+        h.assert_false(
+          _ExpectBool(h, r.has_match(payload + "\n"), payload)?,
+          "jit reject newline")
         r.dispose()
       end
     end
@@ -2359,18 +2920,22 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
             mode + escaped
             where options = [RegexAnchored; RegexEndAnchored])?
         h.assert_true(
-          r_opt == subj, "ASCII opt match " + code.string() + " " + mode)
+          _ExpectBool(h, r_opt.has_match(subj), mode)?,
+          "ASCII opt match " + code.string() + " " + mode)
         h.assert_false(
-          r_opt == other, "ASCII opt reject " + code.string() + " " + mode)
+          _ExpectBool(h, r_opt.has_match(other), mode)?,
+          "ASCII opt reject " + code.string() + " " + mode)
         r_opt.dispose()
 
         for jit in [true; false].values() do
           let r = Regex(mode + "\\A" + escaped + "\\z", jit)?
           _CheckJit(h, r, jit)
           h.assert_true(
-            r == subj, "ASCII jit match " + code.string() + " " + mode)
+            _ExpectBool(h, r.has_match(subj), mode)?,
+            "ASCII jit match " + code.string() + " " + mode)
           h.assert_false(
-            r == other, "ASCII jit reject " + code.string() + " " + mode)
+            _ExpectBool(h, r.has_match(other), mode)?,
+            "ASCII jit reject " + code.string() + " " + mode)
           r.dispose()
         end
       end
@@ -2399,15 +2964,17 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
         for mode in [""; "(?x)"].values() do
           let r = Regex(mode + "\\A" + escaped + "\\z", jit)?
           _CheckJit(h, r, jit)
-          h.assert_true(r == s, "NUL match")
-          h.assert_false(r == bad, "NUL reject")
+          h.assert_true(_ExpectBool(h, r.has_match(s), "NUL")?, "NUL match")
+          h.assert_false(_ExpectBool(h, r.has_match(bad), "NUL")?, "NUL reject")
           r.dispose()
         end
         if has_nul_verb then
           let rn = Regex("(*NUL)(?x)\\A" + escaped + "\\z", jit)?
           _CheckJit(h, rn, jit)
-          h.assert_true(rn == s, "(*NUL) match")
-          h.assert_false(rn == bad, "(*NUL) reject")
+          h.assert_true(
+            _ExpectBool(h, rn.has_match(s), "(*NUL)")?, "(*NUL) match")
+          h.assert_false(
+            _ExpectBool(h, rn.has_match(bad), "(*NUL)")?, "(*NUL) reject")
           rn.dispose()
         end
       end
@@ -2442,15 +3009,21 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
           Regex(
             mode + escaped
             where options = [RegexAnchored; RegexEndAnchored])?
-        h.assert_true(r_opt == u, "Unicode opt match " + mode)
-        h.assert_false(r_opt == "x", "Unicode opt reject x " + mode)
+        h.assert_true(
+          _ExpectBool(h, r_opt.has_match(u), mode)?,
+          "Unicode opt match " + mode)
+        h.assert_false(
+          _ExpectBool(h, r_opt.has_match("x"), mode)?,
+          "Unicode opt reject x " + mode)
         r_opt.dispose()
 
         for jit in [true; false].values() do
           let r = Regex(mode + "\\A" + escaped + "\\z", jit)?
           _CheckJit(h, r, jit)
-          h.assert_true(r == u, "Unicode match " + mode)
-          h.assert_false(r == "x", "Unicode reject x " + mode)
+          h.assert_true(
+            _ExpectBool(h, r.has_match(u), mode)?, "Unicode match " + mode)
+          h.assert_false(
+            _ExpectBool(h, r.has_match("x"), mode)?, "Unicode reject x " + mode)
           r.dispose()
         end
       end
@@ -2458,8 +3031,10 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
         Regex(
           escaped
           where options = [RegexCaseless; RegexAnchored; RegexEndAnchored])?
-      h.assert_true(r_ci == u, "Unicode caseless match")
-      h.assert_false(r_ci == "x", "Unicode caseless reject x")
+      h.assert_true(
+        _ExpectBool(h, r_ci.has_match(u), "ci")?, "Unicode caseless match")
+      h.assert_false(
+        _ExpectBool(h, r_ci.has_match("x"), "ci")?, "Unicode caseless reject x")
       r_ci.dispose()
     end
 
@@ -2467,8 +3042,12 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
       Regex(
         RegexEscape.pattern("\u00E9")
         where options = [RegexCaseless; RegexAnchored; RegexEndAnchored])?
-    h.assert_true(r_ucase == "\u00C9", "Unicode caseless folds e-acute")
-    h.assert_false(r_ucase == "e", "Unicode caseless rejects plain e")
+    h.assert_true(
+      _ExpectBool(h, r_ucase.has_match("\u00C9"), "ucase")?,
+      "Unicode caseless folds e-acute")
+    h.assert_false(
+      _ExpectBool(h, r_ucase.has_match("e"), "ucase")?,
+      "Unicode caseless rejects plain e")
     r_ucase.dispose()
 
     for jit in [true; false].values() do
@@ -2478,15 +3057,23 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
           jit
           where options = [RegexCaseless])?
       _CheckJit(h, r_ucase_jit, jit)
-      h.assert_true(r_ucase_jit == "\u00C9", "Unicode caseless jit match")
-      h.assert_false(r_ucase_jit == "e", "Unicode caseless jit reject")
+      h.assert_true(
+        _ExpectBool(h, r_ucase_jit.has_match("\u00C9"), "ucase jit")?,
+        "Unicode caseless jit match")
+      h.assert_false(
+        _ExpectBool(h, r_ucase_jit.has_match("e"), "ucase jit")?,
+        "Unicode caseless jit reject")
       r_ucase_jit.dispose()
 
       let r_ls =
         Regex("(?x)\\Aa" + RegexEscape.pattern("\u2028") + "b\\z", jit)?
       _CheckJit(h, r_ls, jit)
-      h.assert_true(r_ls == "a\u2028b", "(?x) U+2028 matches literal")
-      h.assert_false(r_ls == "ab", "(?x) U+2028 must not skip U+2028")
+      h.assert_true(
+        _ExpectBool(h, r_ls.has_match("a\u2028b"), "ls")?,
+        "(?x) U+2028 matches literal")
+      h.assert_false(
+        _ExpectBool(h, r_ls.has_match("ab"), "ls")?,
+        "(?x) U+2028 must not skip U+2028")
       r_ls.dispose()
     end
 
@@ -2534,14 +3121,22 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
     h.assert_eq[String]("", empty_esc, "empty input returns empty string")
     let r_empty_opt =
       Regex(empty_esc where options = [RegexAnchored; RegexEndAnchored])?
-    h.assert_true(r_empty_opt == "", "empty opt matches empty")
-    h.assert_false(r_empty_opt == "a", "empty opt rejects a")
+    h.assert_true(
+      _ExpectBool(h, r_empty_opt.has_match(""), "empty opt")?,
+      "empty opt matches empty")
+    h.assert_false(
+      _ExpectBool(h, r_empty_opt.has_match("a"), "empty opt")?,
+      "empty opt rejects a")
     r_empty_opt.dispose()
     for jit in [true; false].values() do
       let r_empty = Regex("\\A" + empty_esc + "\\z", jit)?
       _CheckJit(h, r_empty, jit)
-      h.assert_true(r_empty == "", "empty jit matches empty")
-      h.assert_false(r_empty == "a", "empty jit rejects a")
+      h.assert_true(
+        _ExpectBool(h, r_empty.has_match(""), "empty jit")?,
+        "empty jit matches empty")
+      h.assert_false(
+        _ExpectBool(h, r_empty.has_match("a"), "empty jit")?,
+        "empty jit rejects a")
       r_empty.dispose()
     end
 
@@ -2564,9 +3159,15 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
             RegexDotAll
             RegexAnchored
             RegexEndAnchored ])?
-    h.assert_true(r_all_opts == "^hello.world$\nline2", "all options match")
-    h.assert_false(r_all_opts == "hello.world\nline2", "all options anchors")
-    h.assert_false(r_all_opts == "^helloXworld$\nline2", "all options dot")
+    h.assert_true(
+      _ExpectBool(h, r_all_opts.has_match("^hello.world$\nline2"), "all")?,
+      "all options match")
+    h.assert_false(
+      _ExpectBool(h, r_all_opts.has_match("hello.world\nline2"), "all")?,
+      "all options anchors")
+    h.assert_false(
+      _ExpectBool(h, r_all_opts.has_match("^helloXworld$\nline2"), "all")?,
+      "all options dot")
     r_all_opts.dispose()
 
     for jit in [true; false].values() do
@@ -2576,15 +3177,25 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
           jit
           where options = [RegexCaseless; RegexMultiline; RegexDotAll])?
       _CheckJit(h, r_opts_jit, jit)
-      h.assert_true(r_opts_jit == "^hello.world$\nline2", "opts jit match")
-      h.assert_false(r_opts_jit == "hello.world\nline2", "opts jit anchors")
-      h.assert_false(r_opts_jit == "^helloXworld$\nline2", "opts jit dot")
+      h.assert_true(
+        _ExpectBool(h, r_opts_jit.has_match("^hello.world$\nline2"), "opts")?,
+        "opts jit match")
+      h.assert_false(
+        _ExpectBool(h, r_opts_jit.has_match("hello.world\nline2"), "opts")?,
+        "opts jit anchors")
+      h.assert_false(
+        _ExpectBool(h, r_opts_jit.has_match("^helloXworld$\nline2"), "opts")?,
+        "opts jit dot")
       r_opts_jit.dispose()
     end
 
     let r_pref = Regex("\\A" + RegexEscape.pattern("foo.bar:") + "\\d+\\z")?
-    h.assert_true(r_pref == "foo.bar:42", "prefix+digits match")
-    h.assert_false(r_pref == "fooXbar:42", "prefix+digits literal dot")
+    h.assert_true(
+      _ExpectBool(h, r_pref.has_match("foo.bar:42"), "pref")?,
+      "prefix+digits match")
+    h.assert_false(
+      _ExpectBool(h, r_pref.has_match("fooXbar:42"), "pref")?,
+      "prefix+digits literal dot")
     r_pref.dispose()
 
     let alts = [RegexEscape.pattern("a+b"); RegexEscape.pattern("c*d")]
@@ -2592,28 +3203,43 @@ class \nodoc\ iso _TestRegexEscape is UnitTest
       Regex(
         "|".join(alts.values())
         where options = [RegexAnchored; RegexEndAnchored])?
-    h.assert_true(r_alt == "a+b", "alt 1")
-    h.assert_true(r_alt == "c*d", "alt 2")
-    h.assert_false(r_alt == "aaab", "alt literal +")
+    h.assert_true(_ExpectBool(h, r_alt.has_match("a+b"), "alt 1")?, "alt 1")
+    h.assert_true(_ExpectBool(h, r_alt.has_match("c*d"), "alt 2")?, "alt 2")
+    h.assert_false(
+      _ExpectBool(h, r_alt.has_match("aaab"), "alt +")?, "alt literal +")
     r_alt.dispose()
 
     let r_quant =
       Regex(
         "(?:" + RegexEscape.pattern("a.b") + ")+"
         where options = [RegexAnchored; RegexEndAnchored])?
-    h.assert_true(r_quant == "a.ba.b", "grouped quantifier")
-    h.assert_false(r_quant == "a.bb", "grouped quantifier rejects a.bb")
+    h.assert_true(
+      _ExpectBool(h, r_quant.has_match("a.ba.b"), "quant")?,
+      "grouped quantifier")
+    h.assert_false(
+      _ExpectBool(h, r_quant.has_match("a.bb"), "quant")?,
+      "grouped quantifier rejects a.bb")
     r_quant.dispose()
 
     let r_backref = Regex("\\A(a)\\g{1}" + RegexEscape.pattern("0") + "\\z")?
-    h.assert_true(r_backref == "aa0", "\\g{1} + escaped digit")
-    h.assert_false(r_backref == "a\x08", "\\g{1} does not form \\10")
+    h.assert_true(
+      _ExpectBool(h, r_backref.has_match("aa0"), "backref")?,
+      "\\g{1} + escaped digit")
+    h.assert_false(
+      _ExpectBool(h, r_backref.has_match("a\x08"), "backref")?,
+      "\\g{1} does not form \\10")
     r_backref.dispose()
 
     let r_trail_bs = Regex("\\A" + RegexEscape.pattern("a\\") + "$")?
-    h.assert_true(r_trail_bs == "a\\", "trailing backslash matches a\\")
-    h.assert_false(r_trail_bs == "a$", "trailing backslash rejects a$")
-    h.assert_false(r_trail_bs == "a\\$", "trailing backslash rejects a\\$")
+    h.assert_true(
+      _ExpectBool(h, r_trail_bs.has_match("a\\"), "trail bs")?,
+      "trailing backslash matches a\\")
+    h.assert_false(
+      _ExpectBool(h, r_trail_bs.has_match("a$"), "trail bs")?,
+      "trailing backslash rejects a$")
+    h.assert_false(
+      _ExpectBool(h, r_trail_bs.has_match("a\\$"), "trail bs")?,
+      "trailing backslash rejects a\\$")
     r_trail_bs.dispose()
 
 primitive \nodoc\ _UnicodeScalarGen
@@ -2697,20 +3323,31 @@ class \nodoc\ iso _TestRegexEscapeRoundTripProp is Property[String]
     for mode in modes.values() do
       let r_opt =
         Regex(mode + escaped where options = [RegexAnchored; RegexEndAnchored])?
-      h.assert_true(r_opt == s, "opt match failed in " + mode)
-      h.assert_false(r_opt == longer, "opt matched longer in " + mode)
+      h.assert_true(
+        _ExpectBool(h, r_opt.has_match(s), mode)?,
+        "opt match failed in " + mode)
+      h.assert_false(
+        _ExpectBool(h, r_opt.has_match(longer), mode)?,
+        "opt matched longer in " + mode)
       for mutated in mutations.values() do
-        h.assert_false(r_opt == mutated, "opt matched mutated in " + mode)
+        h.assert_false(
+          _ExpectBool(h, r_opt.has_match(mutated), mode)?,
+          "opt matched mutated in " + mode)
       end
       r_opt.dispose()
 
       for jit in [true; false].values() do
         let r = Regex(mode + "\\A" + escaped + "\\z", jit)?
         _CheckJit(h, r, jit)
-        h.assert_true(r == s, "jit match failed in " + mode)
-        h.assert_false(r == longer, "jit matched longer in " + mode)
+        h.assert_true(
+          _ExpectBool(h, r.has_match(s), mode)?, "jit match failed in " + mode)
+        h.assert_false(
+          _ExpectBool(h, r.has_match(longer), mode)?,
+          "jit matched longer in " + mode)
         for mutated in mutations.values() do
-          h.assert_false(r == mutated, "jit matched mutated in " + mode)
+          h.assert_false(
+            _ExpectBool(h, r.has_match(mutated), mode)?,
+            "jit matched mutated in " + mode)
         end
         r.dispose()
       end
@@ -2845,13 +3482,14 @@ class \nodoc\ iso _TestMatchDispose is UnitTest
 
       let r1 = Regex("(?<n>a+)(b)?", jit)?
       _CheckJit(h, r1, jit)
-      let ma1 = r1("xaaa")?
+      let ma1 = _ExpectMatch(h, r1("xaaa"), "ma1" + tag')?
       _check_live(h, ma1, "apply match-dispose" + tag')?
       ma1.dispose()
       h.assert_true(ma1._disposed(), "apply match disposed" + tag')
       _check_unavailable(h, ma1, "apply match-dispose" + tag')
 
-      let mi1 = r1.matches("xaaa").next()?
+      let mi1 =
+        _ExpectIterMatch(h, r1.matches("xaaa").next()?, "mi1" + tag')?
       _check_live(h, mi1, "iter match-dispose" + tag')?
       mi1.dispose()
       h.assert_true(mi1._disposed(), "iter match disposed" + tag')
@@ -2860,8 +3498,9 @@ class \nodoc\ iso _TestMatchDispose is UnitTest
 
       let r2 = Regex("(?<n>a+)(b)?", jit)?
       _CheckJit(h, r2, jit)
-      let ma2 = r2("xaaa")?
-      let mi2 = r2.matches("xaaa").next()?
+      let ma2 = _ExpectMatch(h, r2("xaaa"), "ma2" + tag')?
+      let mi2 =
+        _ExpectIterMatch(h, r2.matches("xaaa").next()?, "mi2" + tag')?
       _check_live(h, ma2, "apply regex-dispose" + tag')?
       _check_live(h, mi2, "iter regex-dispose" + tag')?
       r2.dispose()
@@ -2878,7 +3517,7 @@ class \nodoc\ iso _TestMatchDispose is UnitTest
 
       let r3 = Regex("", jit)?
       _CheckJit(h, r3, jit)
-      let me1 = r3("a")?
+      let me1 = _ExpectMatch(h, r3("a"), "me1" + tag')?
       h.assert_eq[USize](0, me1.start_pos(), "empty live start" + tag')
       h.assert_eq[USize](
         USize.max_value(), me1.end_pos(), "empty live end" + tag')
@@ -2890,7 +3529,7 @@ class \nodoc\ iso _TestMatchDispose is UnitTest
       h.assert_eq[USize](
         0, me1.end_pos_exclusive(), "empty match-disp excl" + tag')
 
-      let me2 = r3("a")?
+      let me2 = _ExpectMatch(h, r3("a"), "me2" + tag')?
       r3.dispose()
       h.assert_eq[USize](0, me2.start_pos(), "empty regex-disp start" + tag')
       h.assert_eq[USize](
@@ -3005,8 +3644,10 @@ actor \nodoc\ _MatchGcHolder
       let r2 = Regex._create_with_ccontext("(?<n>a+)(b)?", _jit, _kept_cctx)?
       _CheckJit(_h, r2, _jit)
 
-      _m_apply = r1("xaaa")?
-      _m_iter = r2.matches("xaaa").next()?
+      _m_apply = _ExpectMatch(_h, r1("xaaa"), "gc apply" + _tag())?
+      _m_iter =
+        _ExpectIterMatch(
+          _h, r2.matches("xaaa").next()?, "gc iter" + _tag())?
       _kept_frees_before_gc = _kept_stats.frees
 
       if not _h.assert_true(
@@ -3101,3 +3742,1390 @@ class \nodoc\ iso _TestMatchKeepsRegexAlive is UnitTest
   fun apply(h: TestHelper) =>
     h.long_test(5_000_000_000)
     _MatchGcHolder(h)
+
+class \nodoc\ iso _TestErrorClassifiers is UnitTest
+  """
+  Verifies `_ClassifyMatchError`, `_ClassifyReplaceError`, and
+  `_ClassifyIndexError` across all PCRE2 negative error codes (`-1..-76`) and
+  unknown codes.
+  """
+  fun name(): String => "regex/Regex/error-classifiers"
+
+  fun apply(h: TestHelper) =>
+    var code: I32 = -1
+    while code >= -76 do
+      let tag': String = "code=" + code.string()
+      let expected_match: RegexMatchError =
+        if (code <= -3) and (code >= -23) then
+          RegexInvalidUtf8
+        elseif (code == -33) or (code == -36) then
+          RegexInvalidOffset
+        elseif (code == -46) or (code == -47) or (code == -53) or (code == -63)
+        then
+          RegexLimitExceeded
+        else
+          RegexEngineError
+        end
+      h.assert_true(
+        _ClassifyMatchError(code) is expected_match, "match " + tag')
+
+      let expected_replace: RegexReplaceError =
+        if (code <= -3) and (code >= -23) then
+          RegexInvalidReplacement
+        elseif (code == -35) or (code == -49) or (code == -50) or
+          (code == -54) or (code == -55) or (code == -57) or
+          (code == -58) or (code == -59) or (code == -69)
+        then
+          RegexInvalidReplacement
+        elseif (code == -61) or (code == -70) then
+          RegexLimitExceeded
+        else
+          expected_match
+        end
+      h.assert_true(
+        _ClassifyReplaceError(code) is expected_replace, "replace " + tag')
+
+      let expected_index: RegexIndexError =
+        if code == -50 then
+          RegexDuplicateCaptureName
+        else
+          RegexCaptureNotFound
+        end
+      h.assert_true(
+        _ClassifyIndexError(code) is expected_index, "index " + tag')
+
+      code = code - 1
+    end
+
+    for unknown in [I32(-100); I32(0); I32(1)].values() do
+      let tag': String = "unknown=" + unknown.string()
+      h.assert_true(
+        _ClassifyMatchError(unknown) is RegexEngineError, "match " + tag')
+      h.assert_true(
+        _ClassifyReplaceError(unknown) is RegexEngineError, "replace " + tag')
+      h.assert_true(
+        _ClassifyIndexError(unknown) is RegexCaptureNotFound, "index " + tag')
+    end
+
+class \nodoc\ iso _TestMatchErrors is UnitTest
+  """
+  End-to-end verification of `RegexMatchError`, `RegexReplaceError`, and
+  `RegexIndexError` across all `Regex` methods in both JIT and interpreter
+  modes, including custom-allocator leak and OOM checks.
+  """
+  fun name(): String => "regex/Regex/match-errors"
+
+  fun apply(h: TestHelper) ? =>
+    let bad_utf8: String =
+      String.from_array(recover val [as U8: 0xFF; 'a'] end)
+    let bad_utf8_bytes: Array[U8] val = recover val [as U8: 0xFF; 'a'] end
+
+    // Run the 10M default match-limit reproducer once; the (*LIMIT_MATCH=100)
+    // block below covers both JIT and interpreter modes across all methods.
+    let r_default_lim = Regex("^(?:(a+)+b|a+c)")?
+    _CheckJit(h, r_default_lim, true)
+    let default_subj: String = ("a" * 40) + "c"
+    h.assert_true(
+      r_default_lim.has_match(default_subj) is RegexLimitExceeded,
+      "default match limit reproducer")
+    r_default_lim.dispose()
+
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let r_lim = Regex("(*LIMIT_MATCH=100)(?:a+)+b", jit)?
+      _CheckJit(h, r_lim, jit)
+      let lim_s: String = ("a" * 20) + "cb"
+      h.assert_true(
+        r_lim.has_match(lim_s) is RegexLimitExceeded, "lim has_match" + tag')
+      h.assert_true(r_lim(lim_s) is RegexLimitExceeded, "lim apply" + tag')
+      _AssertIterErr(
+        h, r_lim.matches(lim_s), RegexLimitExceeded, "lim matches" + tag')?
+      h.assert_true(
+        r_lim.split(lim_s) is RegexLimitExceeded, "lim split" + tag')
+      h.assert_true(
+        r_lim.replace(lim_s, "X") is RegexLimitExceeded,
+        "lim replace single" + tag')
+      h.assert_true(
+        r_lim.replace(lim_s, "X" where global = true) is RegexLimitExceeded,
+        "lim replace global" + tag')
+      r_lim.dispose()
+
+      let r_lim2 = Regex("(*LIMIT_MATCH=100)x|(?:a+)+b", jit)?
+      _CheckJit(h, r_lim2, jit)
+      let lim2_s: String = "x " + lim_s
+      let it_lim2 = r_lim2.matches(lim2_s)
+      h.assert_true(it_lim2.has_next(), "lim2 has 1st" + tag')
+      let m_lim2 = _ExpectIterMatch(h, it_lim2.next()?, "lim2 1st" + tag')?
+      h.assert_eq[String]("x", m_lim2(0)?, "lim2 1st text" + tag')
+      m_lim2.dispose()
+      _AssertIterErr(h, it_lim2, RegexLimitExceeded, "lim2 2nd" + tag')?
+      h.assert_true(
+        r_lim2.split(lim2_s) is RegexLimitExceeded, "lim2 split" + tag')
+      let r_lim2_single =
+        _ExpectReplace(h, r_lim2.replace(lim2_s, "Y"), "lim2 single" + tag')?
+      h.assert_eq[String]("Y " + lim_s, consume r_lim2_single, "lim2 s" + tag')
+      h.assert_true(
+        r_lim2.replace(lim2_s, "Y" where global = true) is RegexLimitExceeded,
+        "lim2 global" + tag')
+      r_lim2.dispose()
+
+      // PCRE2's JIT does not enforce LIMIT_DEPTH or LIMIT_HEAP; only the
+      // interpreter does.
+      if not jit then
+        let r_depth = Regex("(*LIMIT_DEPTH=2)(?:a|b)*c", false)?
+        _CheckJit(h, r_depth, false)
+        h.assert_true(
+          r_depth.has_match("aaaaac") is RegexLimitExceeded,
+          "depth has_match")
+        h.assert_true(r_depth("aaaaac") is RegexLimitExceeded, "depth apply")
+        _AssertIterErr(
+          h, r_depth.matches("aaaaac"), RegexLimitExceeded, "depth matches")?
+        h.assert_true(
+          r_depth.split("aaaaac") is RegexLimitExceeded, "depth split")
+        h.assert_true(
+          r_depth.replace("aaaaac", "X") is RegexLimitExceeded,
+          "depth replace single")
+        h.assert_true(
+          r_depth.replace("aaaaac", "X" where global = true) is
+            RegexLimitExceeded,
+          "depth replace global")
+        r_depth.dispose()
+
+        let r_heap = Regex("(*LIMIT_HEAP=1)(a|b)*c", false)?
+        _CheckJit(h, r_heap, false)
+        let heap_s: String = ("a" * 200) + "c"
+        h.assert_true(
+          r_heap.has_match(heap_s) is RegexLimitExceeded, "heap has_match")
+        h.assert_true(r_heap(heap_s) is RegexLimitExceeded, "heap apply")
+        _AssertIterErr(
+          h, r_heap.matches(heap_s), RegexLimitExceeded, "heap matches")?
+        h.assert_true(r_heap.split(heap_s) is RegexLimitExceeded, "heap split")
+        h.assert_true(
+          r_heap.replace(heap_s, "X") is RegexLimitExceeded,
+          "heap replace single")
+        h.assert_true(
+          r_heap.replace(heap_s, "X" where global = true) is RegexLimitExceeded,
+          "heap replace global")
+        r_heap.dispose()
+      end
+
+      let r_rloop = Regex("(?<a>(?&b))(?<b>(?&a))", jit)?
+      _CheckJit(h, r_rloop, jit)
+      h.assert_true(
+        r_rloop.has_match("aaa") is RegexEngineError, "rloop has_match" + tag')
+      h.assert_true(r_rloop("aaa") is RegexEngineError, "rloop apply" + tag')
+      _AssertIterErr(
+        h, r_rloop.matches("aaa"), RegexEngineError, "rloop matches" + tag')?
+      h.assert_true(
+        r_rloop.split("aaa") is RegexEngineError, "rloop split" + tag')
+      h.assert_true(
+        r_rloop.replace("aaa", "X") is RegexEngineError,
+        "rloop replace single" + tag')
+      h.assert_true(
+        r_rloop.replace("aaa", "X" where global = true) is RegexEngineError,
+        "rloop replace global" + tag')
+      r_rloop.dispose()
+
+      let r_a = Regex("a", jit)?
+      _CheckJit(h, r_a, jit)
+      h.assert_true(
+        r_a.has_match(bad_utf8) is RegexInvalidUtf8, "utf8 has_match" + tag')
+      h.assert_true(
+        r_a(bad_utf8_bytes) is RegexInvalidUtf8, "utf8 apply" + tag')
+      _AssertIterErr(
+        h, r_a.matches(bad_utf8), RegexInvalidUtf8, "utf8 matches" + tag')?
+      h.assert_true(
+        r_a.split(bad_utf8) is RegexInvalidUtf8, "utf8 split" + tag')
+      h.assert_true(
+        r_a.replace(bad_utf8, "X") is RegexInvalidUtf8,
+        "utf8 replace single" + tag')
+      h.assert_true(
+        r_a.replace(bad_utf8, "X" where global = true) is RegexInvalidUtf8,
+        "utf8 replace global" + tag')
+
+      h.assert_false(
+        _ExpectBool(h, r_a.has_match("ab", 2), "size has_match" + tag')?,
+        "size has_match" + tag')
+      h.assert_true(
+        r_a.has_match("ab", 3) is RegexInvalidOffset,
+        "size+1 has_match" + tag')
+      h.assert_true(
+        r_a.has_match("ab", 5) is RegexInvalidOffset, "off has_match" + tag')
+      h.assert_true(
+        r_a.has_match("éa", 1) is RegexInvalidOffset, "mid has_match" + tag')
+      h.assert_true(r_a("ab", 3) is RegexInvalidOffset, "size+1 apply" + tag')
+      h.assert_true(r_a("ab", 5) is RegexInvalidOffset, "off apply" + tag')
+      h.assert_true(r_a("éa", 1) is RegexInvalidOffset, "mid apply" + tag')
+      _AssertIterErr(
+        h, r_a.matches("ab", 3), RegexInvalidOffset, "size+1 matches" + tag')?
+      _AssertIterErr(
+        h, r_a.matches("ab", 5), RegexInvalidOffset, "off matches" + tag')?
+      _AssertIterErr(
+        h, r_a.matches("éa", 1), RegexInvalidOffset, "mid matches" + tag')?
+      h.assert_true(
+        r_a.split("ab", 3) is RegexInvalidOffset, "size+1 split" + tag')
+      h.assert_true(
+        r_a.split("ab", 5) is RegexInvalidOffset, "off split" + tag')
+      h.assert_true(
+        r_a.split("éa", 1) is RegexInvalidOffset, "mid split" + tag')
+      h.assert_array_eq[String](
+        Array[String],
+        _ExpectSplit(
+          h, r_a.split(bad_utf8, bad_utf8.size()), "split skip utf8" + tag')?,
+        "split skip utf8" + tag')
+      let bad_end: String =
+        String.from_array(recover val [as U8: 'a'; 0xFF] end)
+      let r_lb = Regex("(?<=.)", jit)?
+      _CheckJit(h, r_lb, jit)
+      h.assert_true(
+        r_lb.has_match(bad_end, bad_end.size()) is RegexInvalidUtf8,
+        "lb utf8 control" + tag')
+      h.assert_array_eq[String](
+        Array[String],
+        _ExpectSplit(
+          h, r_lb.split(bad_end, bad_end.size()), "split lb utf8" + tag')?,
+        "split lb utf8" + tag')
+      r_lb.dispose()
+
+      h.assert_true(
+        r_a.replace("ab", "X", 2) is RegexNoMatch,
+        "size replace single" + tag')
+      h.assert_true(
+        r_a.replace("ab", "X", 3) is RegexInvalidOffset,
+        "size+1 replace single" + tag')
+      h.assert_true(
+        r_a.replace("ab", "X", 5) is RegexInvalidOffset,
+        "off replace single" + tag')
+      h.assert_true(
+        r_a.replace("éa", "X", 1) is RegexInvalidOffset,
+        "mid replace single" + tag')
+      h.assert_true(
+        r_a.replace("ab", "X", 3 where global = true) is RegexInvalidOffset,
+        "size+1 replace global" + tag')
+      h.assert_true(
+        r_a.replace("ab", "X", 5 where global = true) is RegexInvalidOffset,
+        "off replace global" + tag')
+      h.assert_true(
+        r_a.replace("éa", "X", 1 where global = true) is RegexInvalidOffset,
+        "mid replace global" + tag')
+
+      h.assert_true(
+        r_a.replace("aaa", "${bad") is RegexInvalidReplacement,
+        "bad syntax single" + tag')
+      h.assert_true(
+        r_a.replace("aaa", "${bad" where global = true) is
+          RegexInvalidReplacement,
+        "bad syntax global" + tag')
+      h.assert_true(
+        r_a.replace("aaa", "$99") is RegexInvalidReplacement,
+        "bad cap single" + tag')
+      h.assert_true(
+        r_a.replace("aaa", "$99" where global = true) is
+          RegexInvalidReplacement,
+        "bad cap global" + tag')
+      h.assert_true(
+        r_a.replace("aaa", bad_utf8) is RegexInvalidReplacement,
+        "bad val utf8 single" + tag')
+      h.assert_true(
+        r_a.replace("aaa", bad_utf8 where global = true) is
+          RegexInvalidReplacement,
+        "bad val utf8 global" + tag')
+      for bad_rep in ["$"; "${}"; "${missing}"].values() do
+        h.assert_true(
+          r_a.replace("aaa", bad_rep) is RegexInvalidReplacement,
+          "bad rep single " + bad_rep + tag')
+        h.assert_true(
+          r_a.replace("aaa", bad_rep where global = true) is
+            RegexInvalidReplacement,
+          "bad rep global " + bad_rep + tag')
+      end
+
+      h.assert_true(
+        r_a.replace("bbb", "${bad") is RegexNoMatch,
+        "lazy syntax single" + tag')
+      h.assert_true(
+        r_a.replace("bbb", "${bad" where global = true) is RegexNoMatch,
+        "lazy syntax global" + tag')
+      h.assert_true(
+        r_a.replace("bbb", bad_utf8) is RegexNoMatch,
+        "lazy utf8 single" + tag')
+      h.assert_true(
+        r_a.replace("bbb", bad_utf8 where global = true) is RegexNoMatch,
+        "lazy utf8 global" + tag')
+
+      h.assert_true(
+        r_a.replace(bad_utf8, bad_utf8) is RegexInvalidUtf8,
+        "subj utf8 before val utf8 single" + tag')
+      h.assert_true(
+        r_a.replace(bad_utf8, bad_utf8 where global = true) is
+          RegexInvalidUtf8,
+        "subj utf8 before val utf8 global" + tag')
+      h.assert_true(
+        r_a.replace(bad_utf8, "${bad") is RegexInvalidUtf8,
+        "subj utf8 before bad syntax single" + tag')
+      h.assert_true(
+        r_a.replace(bad_utf8, "${bad" where global = true) is
+          RegexInvalidUtf8,
+        "subj utf8 before bad syntax global" + tag')
+      h.assert_true(
+        r_a.replace("ab", "${bad", 5) is RegexInvalidOffset,
+        "bad off before bad syntax single" + tag')
+      h.assert_true(
+        r_a.replace("ab", "${bad", 5 where global = true) is
+          RegexInvalidOffset,
+        "bad off before bad syntax global" + tag')
+      h.assert_true(
+        r_a.replace("ab", bad_utf8, 5) is RegexInvalidOffset,
+        "bad off before val utf8 single" + tag')
+      h.assert_true(
+        r_a.replace("ab", bad_utf8, 5 where global = true) is
+          RegexInvalidOffset,
+        "bad off before val utf8 global" + tag')
+
+      r_a.dispose()
+      h.assert_true(
+        r_a.has_match("a") is RegexDisposed, "disposed has_match" + tag')
+      h.assert_true(
+        r_a.has_match("a", 5) is RegexDisposed,
+        "disposed has_match bad off" + tag')
+      h.assert_true(
+        r_a.has_match(bad_utf8) is RegexDisposed,
+        "disposed has_match bad utf8" + tag')
+      h.assert_true(r_a("a") is RegexDisposed, "disposed apply" + tag')
+      h.assert_true(
+        r_a("a", 5) is RegexDisposed, "disposed apply bad off" + tag')
+      h.assert_true(
+        r_a(bad_utf8) is RegexDisposed, "disposed apply bad utf8" + tag')
+      _AssertIterErr(
+        h, r_a.matches("a"), RegexDisposed, "disposed matches" + tag')?
+      h.assert_true(r_a.split("a") is RegexDisposed, "disposed split" + tag')
+      h.assert_true(
+        r_a.replace("a", "X") is RegexDisposed,
+        "disposed replace single" + tag')
+      h.assert_true(
+        r_a.replace(bad_utf8, "${bad", 5) is RegexDisposed,
+        "disposed replace invalid single" + tag')
+      h.assert_true(
+        r_a.replace("a", "X" where global = true) is RegexDisposed,
+        "disposed replace global" + tag')
+      h.assert_true(
+        r_a.replace(bad_utf8, "${bad", 5 where global = true) is RegexDisposed,
+        "disposed replace invalid global" + tag')
+      h.assert_true(r_a.index("x") is RegexDisposed, "disposed index" + tag')
+
+      let r_bsk_rev = Regex._create_allow_lookaround_bsk("(?=ab\\K)a", jit)?
+      _CheckJit(h, r_bsk_rev, jit)
+      h.assert_true(
+        r_bsk_rev.replace("ab", "X") is RegexEngineError,
+        "single bsk start > end" + tag')
+      r_bsk_rev.dispose()
+
+      let r_bsk_lb = Regex._create_allow_lookaround_bsk("(?<=\\Ka)a", jit)?
+      _CheckJit(h, r_bsk_lb, jit)
+      h.assert_true(
+        r_bsk_lb.replace("aaa", "X", 1) is RegexEngineError,
+        "single bsk start < offset" + tag')
+      h.assert_true(
+        r_bsk_lb.replace("aaa", "X", 1 where global = true) is RegexEngineError,
+        "global bsk start < offset" + tag')
+      r_bsk_lb.dispose()
+
+      let r_unset = Regex("a|(b)", jit)?
+      _CheckJit(h, r_unset, jit)
+      h.assert_true(
+        r_unset.replace("a", "$1") is RegexInvalidReplacement,
+        "unset 1st single" + tag')
+      let ok_single =
+        _ExpectReplace(h, r_unset.replace("ba", "$1"), "unset 1st ok" + tag')?
+      h.assert_eq[String]("ba", consume ok_single, "unset 1st ok" + tag')
+      h.assert_true(
+        r_unset.replace("ba", "$1" where global = true) is
+          RegexInvalidReplacement,
+        "unset 2nd global" + tag')
+      r_unset.dispose()
+
+      let r_dup = Regex("(?J)(?<d>a)?(?<d>b)?", jit)?
+      _CheckJit(h, r_dup, jit)
+      let dup_first =
+        _ExpectReplace(h, r_dup.replace("ab", "${d}"), "dup first" + tag')?
+      h.assert_eq[String]("a", consume dup_first, "dup first" + tag')
+      let dup_second =
+        _ExpectReplace(h, r_dup.replace("b", "${d}"), "dup second" + tag')?
+      h.assert_eq[String]("b", consume dup_second, "dup second" + tag')
+      h.assert_true(
+        r_dup.replace("c", "${d}") is RegexInvalidReplacement,
+        "dup unset" + tag')
+      r_dup.dispose()
+
+      let r_idx = Regex("(?J)(?<d>a)(?<u>b)|(?<d>c)", jit)?
+      _CheckJit(h, r_idx, jit)
+      h.assert_eq[USize](
+        2,
+        _ExpectIndex(h, r_idx.index("u"), "idx ok" + tag')?,
+        "idx ok" + tag')
+      h.assert_true(
+        r_idx.index("missing") is RegexCaptureNotFound, "idx missing" + tag')
+      h.assert_true(
+        r_idx.index("u\0x") is RegexCaptureNotFound, "idx nul" + tag')
+      h.assert_true(
+        r_idx.index("d") is RegexDuplicateCaptureName, "idx dup" + tag')
+      r_idx.dispose()
+      h.assert_true(r_idx.index("u") is RegexDisposed, "idx disposed" + tag')
+      h.assert_true(
+        r_idx.index("u\0x") is RegexDisposed, "idx disposed nul" + tag')
+    end
+
+    let alloc_fn =
+      @{(size: USize, data: _AllocCounter ref): Pointer[U8] =>
+        data.attempts = data.attempts + 1
+        if data.fail then return Pointer[U8] end
+        data.allocs = data.allocs + 1
+        @malloc(size)
+      }
+    let free_fn =
+      @{(ptr: Pointer[U8], data: _AllocCounter ref) =>
+        if not ptr.is_null() then
+          data.frees = data.frees + 1
+          @free(ptr)
+        end
+      }
+    let stats: _AllocCounter ref = _AllocCounter
+    let gctx = @pcre2_general_context_create_8(alloc_fn, free_fn, stats)
+    h.assert_false(gctx.is_null(), "general context created")
+    let cctx = @pcre2_compile_context_create_8(gctx)
+    h.assert_false(cctx.is_null(), "compile context created")
+
+    let lim2_alloc_s: String = "x " + ("a" * 20) + "cb"
+    var ok = true
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+      stats.reset()
+      try
+        let ra = Regex._create_with_ccontext("a", jit, cctx)?
+        try
+          _CheckJit(h, ra, jit)
+
+          stats.reset()
+          h.assert_true(
+            _ExpectBool(h, ra.has_match("a"), "hm match" + tag')?,
+            "hm match" + tag')
+          h.assert_true(stats.allocs > 0, "hm match allocs" + tag')
+          h.assert_eq[USize](stats.allocs, stats.frees, "hm match freed" + tag')
+
+          stats.reset()
+          h.assert_false(
+            _ExpectBool(h, ra.has_match("b"), "hm nomatch" + tag')?,
+            "hm nomatch" + tag')
+          h.assert_true(stats.allocs > 0, "hm nomatch allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "hm nomatch freed" + tag')
+
+          stats.reset()
+          h.assert_true(
+            ra.has_match(bad_utf8) is RegexInvalidUtf8, "hm err" + tag')
+          h.assert_true(stats.allocs > 0, "hm err allocs" + tag')
+          h.assert_eq[USize](stats.allocs, stats.frees, "hm err freed" + tag')
+
+          stats.reset()
+          h.assert_true(ra("b") is RegexNoMatch, "apply nomatch" + tag')
+          h.assert_true(stats.allocs > 0, "apply nomatch allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "apply nomatch freed" + tag')
+
+          stats.reset()
+          h.assert_true(ra(bad_utf8) is RegexInvalidUtf8, "apply err" + tag')
+          h.assert_true(stats.allocs > 0, "apply err allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "apply err freed" + tag')
+
+          stats.reset()
+          _AssertIterErr(
+            h, ra.matches(bad_utf8), RegexInvalidUtf8, "iter err" + tag')?
+          h.assert_true(stats.allocs > 0, "iter err allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "iter err freed" + tag')
+
+          stats.reset()
+          h.assert_true(
+            ra.split(bad_utf8) is RegexInvalidUtf8, "split err" + tag')
+          h.assert_true(stats.allocs > 0, "split err allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "split err freed" + tag')
+
+          stats.reset()
+          let rs_ok =
+            _ExpectReplace(h, ra.replace("a", "X"), "single ok" + tag')?
+          h.assert_eq[String]("X", consume rs_ok, "single ok" + tag')
+          h.assert_true(stats.allocs > 0, "single ok allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "single ok freed" + tag')
+
+          stats.reset()
+          h.assert_true(
+            ra.replace(bad_utf8, "X") is RegexInvalidUtf8, "single utf8" + tag')
+          h.assert_true(stats.allocs > 0, "single utf8 allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "single utf8 freed" + tag')
+
+          stats.reset()
+          h.assert_true(
+            ra.replace("a", "${bad") is RegexInvalidReplacement,
+            "single bad repl" + tag')
+          h.assert_true(stats.allocs > 0, "single bad repl allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "single bad repl freed" + tag')
+
+          stats.reset()
+          h.assert_true(
+            ra.replace("bbb", "${bad") is RegexNoMatch,
+            "lazy single alloc" + tag')
+          h.assert_true(stats.allocs > 0, "lazy single allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "lazy single freed" + tag')
+
+          stats.reset()
+          h.assert_true(
+            ra.replace("bbb", bad_utf8 where global = true) is RegexNoMatch,
+            "lazy global alloc" + tag')
+          h.assert_true(stats.allocs > 0, "lazy global allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "lazy global freed" + tag')
+
+          stats.reset()
+          h.assert_array_eq[String](
+            Array[String],
+            _ExpectSplit(h, ra.split("abc", 3), "split at end" + tag')?,
+            "split at end" + tag')
+          h.assert_eq[USize](0, stats.allocs, "split at end allocs" + tag')
+          h.assert_eq[USize](0, stats.frees, "split at end frees" + tag')
+
+          stats.reset()
+          stats.fail = true
+          h.assert_true(
+            ra.has_match("a") is RegexEngineError, "oom has_match" + tag')
+          h.assert_true(ra("a") is RegexEngineError, "oom apply" + tag')
+          _AssertIterErr(
+            h, ra.matches("a"), RegexEngineError, "oom matches" + tag')?
+          h.assert_true(ra.split("a") is RegexEngineError, "oom split" + tag')
+          h.assert_true(
+            ra.replace("a", "X") is RegexEngineError,
+            "oom replace single" + tag')
+          h.assert_true(
+            ra.replace("a", "X" where global = true) is RegexEngineError,
+            "oom replace global" + tag')
+          stats.fail = false
+          h.assert_true(stats.attempts >= 6, "oom attempted" + tag')
+          h.assert_eq[USize](0, stats.allocs, "oom zero allocs" + tag')
+          h.assert_eq[USize](0, stats.frees, "oom zero frees" + tag')
+        else
+          stats.fail = false
+          ok = false
+        end
+        ra.dispose()
+
+        let rl2 =
+          Regex._create_with_ccontext("(*LIMIT_MATCH=10)x|(?:a+)+b", jit, cctx)?
+        _CheckJit(h, rl2, jit)
+        stats.reset()
+        h.assert_true(
+          rl2.split(lim2_alloc_s) is RegexLimitExceeded,
+          "2nd split err" + tag')
+        h.assert_true(stats.allocs > 0, "2nd split allocs" + tag')
+        h.assert_eq[USize](
+          stats.allocs, stats.frees, "2nd split freed" + tag')
+
+        stats.reset()
+        h.assert_true(
+          rl2.replace(lim2_alloc_s, "Y" where global = true) is
+            RegexLimitExceeded,
+          "2nd global lim err" + tag')
+        h.assert_true(stats.allocs > 0, "2nd global lim allocs" + tag')
+        h.assert_eq[USize](
+          stats.allocs, stats.frees, "2nd global lim freed" + tag')
+        rl2.dispose()
+
+        let ru2 = Regex._create_with_ccontext("a|(b)", jit, cctx)?
+        _CheckJit(h, ru2, jit)
+        stats.reset()
+        h.assert_true(
+          ru2.replace("ba", "$1" where global = true) is
+            RegexInvalidReplacement,
+          "2nd global unset err" + tag')
+        h.assert_true(stats.allocs > 0, "2nd global unset allocs" + tag')
+        h.assert_eq[USize](
+          stats.allocs, stats.frees, "2nd global unset freed" + tag')
+        ru2.dispose()
+      else
+        stats.fail = false
+        ok = false
+      end
+    end
+
+    @pcre2_compile_context_free_8(cctx)
+    @pcre2_general_context_free_8(gctx)
+    if not ok then
+      error
+    end
+
+class \nodoc\ iso _TestReplaceAndEmptyBuffers is UnitTest
+  """
+  Verifies single and global `Regex.replace` behavior across `ByteSeq box`
+  inputs, `Array[U8] iso` outputs, `_AppendBytes` growth and overflow guards,
+  and null-backed empty buffers via `_NonNullPtr`.
+  """
+  fun name(): String => "regex/Regex/replace-and-empty-buffers"
+
+  fun apply(h: TestHelper) ? =>
+    let empty_arr: Array[U8] val = recover val Array[U8] end
+    let empty_arr_str: String = String.from_array(empty_arr)
+    let empty_iso_str: String ref =
+      String.from_iso_array(recover iso Array[U8] end)
+    let empty_trimmed = String .> trim_in_place(0, 0)
+    h.assert_true(empty_arr.cpointer().is_null(), "empty_arr ptr null")
+    h.assert_true(empty_arr_str.cpointer().is_null(), "empty_arr_str ptr null")
+    h.assert_true(empty_iso_str.cpointer().is_null(), "empty_iso_str ptr null")
+    h.assert_false(
+      empty_trimmed.cpointer().is_null(), "empty_trimmed ptr non-null")
+    h.assert_false(_NonNullPtr(empty_arr).is_null(), "nonnull empty_arr")
+    h.assert_false(
+      _NonNullPtr(empty_arr_str).is_null(), "nonnull empty_arr_str")
+    h.assert_false(
+      _NonNullPtr(empty_iso_str).is_null(), "nonnull empty_iso_str")
+    h.assert_true(
+      _NonNullPtr(empty_trimmed) == empty_trimmed.cpointer(),
+      "nonnull preserves non-null empty")
+    let non_empty: String = "a"
+    h.assert_true(
+      _NonNullPtr(non_empty) == non_empty.cpointer(),
+      "nonnull preserves non-empty")
+
+    h.assert_true(
+      _AppendBytes[String iso](
+        recover String .> append("ab") end,
+        "".cpointer(),
+        USize.max_value()) is RegexEngineError,
+      "append string overflow")
+    h.assert_true(
+      _AppendBytes[String iso](
+        recover String .> append("ab") end,
+        "".cpointer(),
+        USize.max_value() - 3) is RegexEngineError,
+      "append string near max")
+    h.assert_true(
+      _AppendBytes[Array[U8] iso](
+        recover Array[U8] .> append("ab") end,
+        "".cpointer(),
+        USize.max_value()) is RegexEngineError,
+      "append array overflow")
+    h.assert_true(
+      _AppendBytes.pair[String iso](
+        recover String .> append("ab") end,
+        "".cpointer(),
+        USize.max_value(),
+        "".cpointer(),
+        0) is RegexEngineError,
+      "append pair len1 overflow")
+    h.assert_true(
+      _AppendBytes.pair[String iso](
+        recover String .> append("ab") end,
+        "x".cpointer(),
+        1,
+        "".cpointer(),
+        USize.max_value()) is RegexEngineError,
+      "append pair len2 overflow")
+    match \exhaustive\ _AppendBytes[Array[U8] iso](
+      recover Array[U8] .> append("ab") end, Pointer[U8], 0)
+    | let a0: Array[U8] iso =>
+      h.assert_array_eq[U8]("ab".array(), consume a0, "append array len 0")
+    | RegexEngineError =>
+      h.fail("append array len 0 failed: engine")
+    end
+
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let r_a = Regex("a", jit)?
+      _CheckJit(h, r_a, jit)
+      h.assert_false(
+        _ExpectBool(h, r_a.has_match("ab", 1), "valid off false" + tag')?,
+        "valid off false" + tag')
+      h.assert_true(
+        _ExpectBool(h, r_a.has_match("ba", 1), "valid off true" + tag')?,
+        "valid off true" + tag')
+      let off_s =
+        _ExpectReplace(h, r_a.replace("aaa", "X", 1), "off single" + tag')?
+      h.assert_eq[String]("aXa", consume off_s, "off single" + tag')
+      let off_g =
+        _ExpectReplace(
+          h,
+          r_a.replace("aaa", "X", 1 where global = true),
+          "off global" + tag')?
+      h.assert_eq[String]("aXX", consume off_g, "off global" + tag')
+
+      let a1 =
+        _ExpectReplaceBytes(
+          h, r_a.replace[Array[U8] iso]("aba", "X"), "arr single" + tag')?
+      h.assert_array_eq[U8]("Xba".array(), consume a1, "arr single" + tag')
+      let a2 =
+        _ExpectReplaceBytes(
+          h,
+          r_a.replace[Array[U8] iso]("aba", "X" where global = true),
+          "arr global" + tag')?
+      h.assert_array_eq[U8]("XbX".array(), consume a2, "arr global" + tag')
+      let z100: String = "z" * 100
+      let a_grow =
+        _ExpectReplaceBytes(
+          h,
+          r_a.replace[Array[U8] iso]("aa", z100 where global = true),
+          "arr grow" + tag')?
+      h.assert_array_eq[U8](
+        (z100 + z100).array(), consume a_grow, "arr grow" + tag')
+      let a_es =
+        _ExpectReplaceBytes(
+          h, r_a.replace[Array[U8] iso]("aba", ""), "arr empty s" + tag')?
+      h.assert_array_eq[U8]("ba".array(), consume a_es, "arr empty s" + tag')
+      let a_eg =
+        _ExpectReplaceBytes(
+          h,
+          r_a.replace[Array[U8] iso]("aba", "" where global = true),
+          "arr empty g" + tag')?
+      h.assert_array_eq[U8]("b".array(), consume a_eg, "arr empty g" + tag')
+
+      let s_ref = String .> append("a,a")
+      let a_ref = Array[U8] .> append("a,a")
+      let a_val: Array[U8] val = "a,a".array()
+      let v_ref = String .> append("Z")
+      h.assert_true(
+        _ExpectBool(h, r_a.has_match(s_ref), "has_match String ref" + tag')?,
+        "has_match String ref" + tag')
+      h.assert_true(
+        _ExpectBool(h, r_a.has_match(a_ref), "has_match Array ref" + tag')?,
+        "has_match Array ref" + tag')
+      h.assert_array_eq[String](
+        [""; ","],
+        _ExpectSplit(h, r_a.split(s_ref), "split String ref" + tag')?,
+        "split String ref" + tag')
+      let rs1 =
+        _ExpectReplace(
+          h, r_a.replace(s_ref, v_ref), "replace String ref single" + tag')?
+      h.assert_eq[String](
+        "Z,a", consume rs1, "replace String ref single" + tag')
+      let rs_av =
+        _ExpectReplace(
+          h, r_a.replace(a_val, v_ref), "replace Array val single" + tag')?
+      h.assert_eq[String](
+        "Z,a", consume rs_av, "replace Array val single" + tag')
+      let rs_ar =
+        _ExpectReplace(
+          h, r_a.replace(a_ref, v_ref), "replace Array ref single" + tag')?
+      h.assert_eq[String](
+        "Z,a", consume rs_ar, "replace Array ref single" + tag')
+      let rs2 =
+        _ExpectReplace(
+          h,
+          r_a.replace(a_ref, v_ref where global = true),
+          "replace Array ref global" + tag')?
+      h.assert_eq[String]("Z,Z", consume rs2, "replace Array ref global" + tag')
+      let rs_empty =
+        _ExpectReplace(
+          h, r_a.replace("a,a", ""), "replace empty val single" + tag')?
+      h.assert_eq[String](",a", consume rs_empty, "replace empty val" + tag')
+
+      h.assert_false(
+        _ExpectBool(h, r_a.has_match(empty_arr), "empty arr has_match" + tag')?,
+        "empty arr has_match" + tag')
+      h.assert_false(
+        _ExpectBool(
+          h, r_a.has_match(empty_arr_str), "empty arr str has_match" + tag')?,
+        "empty arr str has_match" + tag')
+      h.assert_false(
+        _ExpectBool(
+          h, r_a.has_match(empty_trimmed), "empty trimmed has_match" + tag')?,
+        "empty trimmed has_match" + tag')
+      h.assert_true(r_a(empty_arr) is RegexNoMatch, "empty arr apply" + tag')
+      h.assert_true(
+        r_a(empty_arr_str) is RegexNoMatch, "empty arr str apply" + tag')
+      h.assert_false(
+        r_a.matches(empty_arr).has_next(), "empty arr matches" + tag')
+      h.assert_true(
+        r_a.replace(empty_arr, "X") is RegexNoMatch,
+        "empty arr replace subj" + tag')
+      let rep_empty_val_s =
+        _ExpectReplace(
+          h, r_a.replace("aba", empty_arr), "empty arr val single" + tag')?
+      h.assert_eq[String](
+        "ba", consume rep_empty_val_s, "empty arr val single" + tag')
+      let rep_empty_val_g =
+        _ExpectReplace(
+          h,
+          r_a.replace("aba", empty_arr where global = true),
+          "empty arr val global" + tag')?
+      h.assert_eq[String](
+        "b", consume rep_empty_val_g, "empty arr val global" + tag')
+      r_a.dispose()
+
+      let r_empty_pat = Regex(empty_arr, jit)?
+      _CheckJit(h, r_empty_pat, jit)
+      h.assert_true(
+        _ExpectBool(
+          h, r_empty_pat.has_match("ab", 2), "empty pat at size" + tag')?,
+        "empty pat at size" + tag')
+      h.assert_true(
+        _ExpectBool(
+          h, r_empty_pat.has_match(empty_arr), "empty pat arr" + tag')?,
+        "empty pat arr" + tag')
+      h.assert_true(
+        _ExpectBool(
+          h, r_empty_pat.has_match(empty_arr_str), "empty pat arr str" + tag')?,
+        "empty pat arr str" + tag')
+      h.assert_true(
+        _ExpectBool(
+          h, r_empty_pat.has_match(empty_trimmed), "empty pat trimmed" + tag')?,
+        "empty pat trimmed" + tag')
+      let m_ea = _ExpectMatch(h, r_empty_pat(empty_arr), "empty apply" + tag')?
+      h.assert_eq[USize](0, m_ea.start_pos(), "empty apply pos" + tag')
+      m_ea.dispose()
+      let it_ea = r_empty_pat.matches(empty_arr)
+      h.assert_true(it_ea.has_next(), "empty iter has_next" + tag')
+      let m_eai = _ExpectIterMatch(h, it_ea.next()?, "empty iter next" + tag')?
+      h.assert_eq[USize](0, m_eai.start_pos(), "empty iter pos" + tag')
+      m_eai.dispose()
+      h.assert_false(it_ea.has_next(), "empty iter done" + tag')
+      let rep_ea_s =
+        _ExpectReplace(
+          h, r_empty_pat.replace(empty_arr, "X"), "empty subj single" + tag')?
+      h.assert_eq[String]("X", consume rep_ea_s, "empty subj single" + tag')
+      let rep_ea_g =
+        _ExpectReplace(
+          h,
+          r_empty_pat.replace(empty_arr, "X" where global = true),
+          "empty subj global" + tag')?
+      h.assert_eq[String]("X", consume rep_ea_g, "empty subj global" + tag')
+      let rep_ea_e =
+        _ExpectReplace(
+          h,
+          r_empty_pat.replace(empty_arr, empty_arr),
+          "empty both single" + tag')?
+      h.assert_eq[String]("", consume rep_ea_e, "empty both single" + tag')
+      r_empty_pat.dispose()
+
+      let r_astar = Regex("a*", jit)?
+      _CheckJit(h, r_astar, jit)
+      let s_e0 =
+        _ExpectReplace(h, r_astar.replace("", "X"), "single empty 0" + tag')?
+      h.assert_eq[String]("X", consume s_e0, "single empty 0" + tag')
+      let s_ebaa =
+        _ExpectReplace(
+          h, r_astar.replace("baa", "X"), "single empty baa" + tag')?
+      h.assert_eq[String]("Xbaa", consume s_ebaa, "single empty baa" + tag')
+      let s_emid =
+        _ExpectReplace(
+          h, r_astar.replace("bb", "X", 1), "single empty mid" + tag')?
+      h.assert_eq[String]("bXb", consume s_emid, "single empty mid" + tag')
+      let s_eend =
+        _ExpectReplace(
+          h, r_astar.replace("aaa", "X", 3), "single empty end" + tag')?
+      h.assert_eq[String]("aaaX", consume s_eend, "single empty end" + tag')
+      r_astar.dispose()
+
+      let r_whole = Regex("^a+$", jit)?
+      _CheckJit(h, r_whole, jit)
+      let s_whole =
+        _ExpectReplace(h, r_whole.replace("aaaa", "X"), "single whole" + tag')?
+      h.assert_eq[String]("X", consume s_whole, "single whole" + tag')
+      r_whole.dispose()
+
+      let r_word = Regex("(?<w>[a-z]+)", jit)?
+      _CheckJit(h, r_word, jit)
+      let s_br =
+        _ExpectReplace(
+          h, r_word.replace("hi yo", "[$1:${w}:$$:$0]"), "single br" + tag')?
+      h.assert_eq[String]("[hi:hi:$:hi] yo", consume s_br, "single br" + tag')
+      let c100: String = "c" * 100
+      let s_grow =
+        _ExpectReplace(h, r_word.replace(c100, "$1$1$1"), "single grow" + tag')?
+      h.assert_eq[String](
+        c100 + c100 + c100, consume s_grow, "single grow" + tag')
+      r_word.dispose()
+
+      let r_bsk = Regex("a\\Kb", jit)?
+      _CheckJit(h, r_bsk, jit)
+      let bsk0 =
+        _ExpectReplace(h, r_bsk.replace("xababy", "Z"), "single bsk 0" + tag')?
+      h.assert_eq[String]("xaZaby", consume bsk0, "single bsk 0" + tag')
+      let bsk1 =
+        _ExpectReplace(
+          h, r_bsk.replace("xababy", "Z", 2), "single bsk off" + tag')?
+      h.assert_eq[String]("xabaZy", consume bsk1, "single bsk off" + tag')
+      r_bsk.dispose()
+
+      let r_utf = Regex("é|😀", jit)?
+      _CheckJit(h, r_utf, jit)
+      let u0 =
+        _ExpectReplace(h, r_utf.replace("aéb😀c", "λ"), "single utf 0" + tag')?
+      h.assert_eq[String]("aλb😀c", consume u0, "single utf 0" + tag')
+      let u1 =
+        _ExpectReplace(
+          h, r_utf.replace("aéb😀c", "λ", 3), "single utf off" + tag')?
+      h.assert_eq[String]("aébλc", consume u1, "single utf off" + tag')
+      r_utf.dispose()
+
+      let r_nul = Regex("(x\\0y)", jit)?
+      _CheckJit(h, r_nul, jit)
+      let nul_subj: String = "a\0x\0y\0x\0y\0b"
+      let nul_val: String = "p\0$1\0q"
+      let nul_exp_s: String = "a\0p\0x\0y\0q\0x\0y\0b"
+      let nul_exp_g: String = "a\0p\0x\0y\0q\0p\0x\0y\0q\0b"
+      let ns =
+        _ExpectReplace(
+          h, r_nul.replace(nul_subj, nul_val), "nul str single" + tag')?
+      h.assert_eq[String](nul_exp_s, consume ns, "nul str single" + tag')
+      let ng =
+        _ExpectReplace(
+          h,
+          r_nul.replace(nul_subj, nul_val where global = true),
+          "nul str global" + tag')?
+      h.assert_eq[String](nul_exp_g, consume ng, "nul str global" + tag')
+      let nas =
+        _ExpectReplaceBytes(
+          h,
+          r_nul.replace[Array[U8] iso](nul_subj, nul_val),
+          "nul arr single" + tag')?
+      h.assert_array_eq[U8](
+        nul_exp_s.array(), consume nas, "nul arr single" + tag')
+      let nag =
+        _ExpectReplaceBytes(
+          h,
+          r_nul.replace[Array[U8] iso](nul_subj, nul_val where global = true),
+          "nul arr global" + tag')?
+      h.assert_array_eq[U8](
+        nul_exp_g.array(), consume nag, "nul arr global" + tag')
+      r_nul.dispose()
+    end
+
+class \nodoc\ iso _TestCrossMethodErrorProp is Property[(Array[U8] val, USize)]
+  """
+  Verifies that `has_match`, `apply`, `matches`, `split`, and single/global
+  `replace` agree on outcomes and error categories across valid and invalid
+  UTF-8 inputs and arbitrary offsets, and that JIT and interpreter agree.
+  """
+  fun name(): String => "regex/Regex/cross-method-error-prop"
+
+  fun gen(): Generator[(Array[U8] val, USize)] =>
+    let raw_bytes_gen =
+      Generators.array_of[U8](
+        Generators.u8(0, 255) where from = 0, to = 12)
+        .map[Array[U8] val]({(arr: Array[U8]): Array[U8] val => arr.clone() })
+    let valid_chunk_gen =
+      Generators.frequency[String](
+        [ (3, Generators.one_of[String](["a"; "b"; ","; "\0"]))
+          (3, _UnicodeScalarGen()) ])
+    let valid_bytes_gen =
+      Generators.array_of[String](valid_chunk_gen where from = 0, to = 6)
+        .map[Array[U8] val]({(parts: Array[String]): Array[U8] val =>
+          let out = recover String end
+          for p in parts.values() do
+            out.append(p)
+          end
+          let s: String = consume out
+          s.array()
+        })
+    let invalid_samples: Array[Array[U8] val] val =
+      [ recover val [0xFF; 'a'] end
+        recover val ['a'; 0xFF] end
+        recover val [0x80; 'a'; 'b'] end
+        recover val [0xC0; 0xAF; 'a'] end
+        recover val ['a'; 0xE0; 0x80; 0xAF] end
+        recover val [0xFF; 'x'; 'a'] end
+        recover val [0xC2] end
+        recover val [0xE2; 0x82] end
+        recover val [0xF0; 0x9F; 0x98] end
+        recover val ['a'; 0xED; 0xA0; 0x80] end
+        recover val ['a'; 0xF4; 0x90; 0x80; 0x80] end ]
+    let subj_gen =
+      Generators.frequency[Array[U8] val](
+        [ (4, valid_bytes_gen)
+          (3, raw_bytes_gen)
+          (3, Generators.one_of[Array[U8] val](invalid_samples)) ])
+    subj_gen.flat_map[(Array[U8] val, USize)](
+      {(subj: Array[U8] val): Generator[(Array[U8] val, USize)] =>
+        let n = subj.size()
+        let off_gen =
+          Generators.frequency[USize](
+            [ (2, Generators.unit[USize](0))
+              (4, Generators.usize(0, n))
+              (2, Generators.unit[USize](n))
+              (2, Generators.unit[USize](n + 1))
+              (1, Generators.usize(n + 1, n + 4)) ])
+        off_gen.map[(Array[U8] val, USize)](
+          {(off: USize): (Array[U8] val, USize) => (subj, off) })
+      })
+
+  fun _outcome_tag(
+    r: Regex,
+    s: String,
+    off: USize,
+    has_lookbehind: Bool)
+    : String ?
+  =>
+    let a_tag: String =
+      match \exhaustive\ r(s, off)
+      | let m: Match =>
+        m.dispose()
+        "match"
+      | RegexNoMatch => "none"
+      | let err: RegexMatchError => _ErrorTag(err)
+      end
+    if off > s.size() then
+      if a_tag != "invalid-offset" then
+        return "contract-mismatch:off>size:" + a_tag
+      end
+    elseif _ValidUtf8(s) then
+      if not _OnBoundary(s, off) then
+        if a_tag != "invalid-offset" then
+          return "contract-mismatch:mid-char:" + a_tag
+        end
+      elseif (a_tag != "match") and (a_tag != "none") then
+        return "contract-mismatch:valid:" + a_tag
+      end
+    elseif (off < s.size()) and (not _ValidUtf8(s.substring(off.isize()))) then
+      if (off == 0) or _OnBoundary(s, off) then
+        if a_tag != "invalid-utf8" then
+          return "contract-mismatch:invalid-tail-boundary:" + a_tag
+        end
+      elseif (a_tag != "invalid-utf8") and (a_tag != "invalid-offset") then
+        return "contract-mismatch:invalid-tail:" + a_tag
+      end
+    elseif (not has_lookbehind) and (a_tag != "match") and (a_tag != "none")
+    then
+      return "contract-mismatch:valid-suffix:" + a_tag
+    end
+    let hm_tag: String =
+      match \exhaustive\ r.has_match(s, off)
+      | true => "match"
+      | false => "none"
+      | let err: RegexMatchError => _ErrorTag(err)
+      end
+    let it = r.matches(s, off)
+    let it_tag: String =
+      if not it.has_next() then
+        "none"
+      else
+        match \exhaustive\ it.next()?
+        | let m: Match =>
+          m.dispose()
+          var steps: USize = 1
+          let max_steps = (2 * s.size()) + 2
+          while it.has_next() do
+            steps = steps + 1
+            if steps > max_steps then
+              return "iter-runaway"
+            end
+            match \exhaustive\ it.next()?
+            | let m2: Match => m2.dispose()
+            | let err2: RegexMatchError =>
+              return "iter-late-err:" + _ErrorTag(err2)
+            end
+          end
+          "match"
+        | let err: RegexMatchError =>
+          if it.has_next() then
+            return "iter-not-done:" + _ErrorTag(err)
+          end
+          _ErrorTag(err)
+        end
+      end
+    let rs_tag: String =
+      match \exhaustive\ r.replace(s, "X", off)
+      | let _: String iso => "match"
+      | RegexNoMatch => "none"
+      | let err: RegexReplaceError => _ErrorTag(err)
+      end
+    let rg_tag: String =
+      match \exhaustive\ r.replace(s, "X", off where global = true)
+      | let _: String iso => "match"
+      | RegexNoMatch => "none"
+      | let err: RegexReplaceError => _ErrorTag(err)
+      end
+    if (hm_tag != a_tag) or (it_tag != a_tag) or (rs_tag != a_tag) or
+      (rg_tag != a_tag)
+    then
+      return "mismatch:" + a_tag + "/" + hm_tag + "/" + it_tag + "/" +
+        rs_tag + "/" + rg_tag
+    end
+    let bad_rep_exp: String =
+      if a_tag == "match" then "invalid-replacement" else a_tag end
+    let brs_tag: String =
+      match \exhaustive\ r.replace(s, "${bad", off)
+      | let _: String iso => "match"
+      | RegexNoMatch => "none"
+      | let err: RegexReplaceError => _ErrorTag(err)
+      end
+    let brg_tag: String =
+      match \exhaustive\ r.replace(s, "${bad", off where global = true)
+      | let _: String iso => "match"
+      | RegexNoMatch => "none"
+      | let err: RegexReplaceError => _ErrorTag(err)
+      end
+    if (brs_tag != bad_rep_exp) or (brg_tag != bad_rep_exp) then
+      return "mismatch:bad-rep:" + bad_rep_exp + "/" + brs_tag + "/" + brg_tag
+    end
+    let sp_tag: String =
+      match \exhaustive\ r.split(s, off)
+      | let parts: Array[String] iso =>
+        if (off == s.size()) and (parts.size() != 0) then
+          "split-nonempty-at-size"
+        else
+          "ok"
+        end
+      | let err: RegexMatchError => _ErrorTag(err)
+      end
+    let sp_expected: String =
+      if off > s.size() then
+        a_tag
+      elseif off == s.size() then
+        "ok"
+      elseif (a_tag == "match") or (a_tag == "none") then
+        "ok"
+      else
+        a_tag
+      end
+    if sp_tag != sp_expected then
+      return "split-mismatch:" + sp_tag + "!=" + sp_expected
+    end
+    a_tag
+
+  fun ref property(arg1: (Array[U8] val, USize), h: PropertyHelper) ? =>
+    (let bytes, let off) = arg1
+    let s: String = String.from_array(bytes)
+    let cases: Array[(String, Bool)] val =
+      [("a", false); ("(?<=.)a", true); ("a*", false)]
+    for (pat, has_lb) in cases.values() do
+      let r_jit = Regex(pat, true)?
+      let r_int = Regex(pat, false)?
+      _CheckJit(h, r_jit, true)
+      _CheckJit(h, r_int, false)
+      let t_jit = _outcome_tag(r_jit, s, off, has_lb)?
+      let t_int = _outcome_tag(r_int, s, off, has_lb)?
+      r_jit.dispose()
+      r_int.dispose()
+      for prefix in
+        [ "mismatch:"; "split-mismatch:"; "iter-not-done"; "iter-runaway"
+          "iter-late-err:"; "contract-mismatch:" ].values()
+      do
+        h.assert_false(t_jit.at(prefix), pat + " jit " + t_jit)
+        h.assert_false(t_int.at(prefix), pat + " int " + t_int)
+      end
+      h.assert_eq[String](t_jit, t_int, pat + " jit vs int off=" + off.string())
+    end
+
+class \nodoc\ iso _TestMatchIteratorLazyAndDisposal is UnitTest
+  """
+  Verifies `MatchIterator` lazy construction, idempotent `has_next()`,
+  fail-closed disposal transitions, direct `next()?` usage, termination after
+  an empty match at the end of the subject, and `Array[U8] val` subjects with
+  non-zero offsets.
+  """
+  fun name(): String => "regex/MatchIterator/lazy-and-disposal"
+
+  fun apply(h: TestHelper) ? =>
+    let alloc_fn =
+      @{(size: USize, data: _AllocCounter ref): Pointer[U8] =>
+        data.allocs = data.allocs + 1
+        @malloc(size)
+      }
+    let free_fn =
+      @{(ptr: Pointer[U8], data: _AllocCounter ref) =>
+        if not ptr.is_null() then
+          data.frees = data.frees + 1
+          @free(ptr)
+        end
+      }
+    let stats: _AllocCounter ref = _AllocCounter
+    let gctx = @pcre2_general_context_create_8(alloc_fn, free_fn, stats)
+    h.assert_false(gctx.is_null(), "general context created")
+    let cctx = @pcre2_compile_context_create_8(gctx)
+    h.assert_false(cctx.is_null(), "compile context created")
+
+    var ok = true
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+      try
+        let r_lazy = Regex._create_with_ccontext("a", jit, cctx)?
+        try
+          _CheckJit(h, r_lazy, jit)
+          stats.reset()
+          let it_lazy = r_lazy.matches("aba")
+          h.assert_true(it_lazy._is_pending(), "lazy pending" + tag')
+          h.assert_eq[USize](0, stats.allocs, "lazy 0 allocs" + tag')
+          h.assert_eq[USize](0, stats.frees, "lazy 0 frees" + tag')
+
+          h.assert_true(it_lazy.has_next(), "lazy has_next 1" + tag')
+          let after_first = stats.allocs
+          h.assert_true(after_first > 0, "lazy fetched" + tag')
+          h.assert_true(it_lazy.has_next(), "lazy has_next 2" + tag')
+          h.assert_eq[USize](after_first, stats.allocs, "idempotent" + tag')
+
+          let m1 = _ExpectIterMatch(h, it_lazy.next()?, "lazy m1" + tag')?
+          h.assert_eq[USize](0, m1.start_pos(), "lazy m1 pos" + tag')
+          m1.dispose()
+          h.assert_true(it_lazy._is_pending(), "lazy pending after m1" + tag')
+          h.assert_eq[USize](
+            after_first, stats.allocs, "no prefetch in next" + tag')
+
+          let m2 = _ExpectIterMatch(h, it_lazy.next()?, "lazy m2" + tag')?
+          h.assert_eq[USize](2, m2.start_pos(), "lazy m2 pos" + tag')
+          m2.dispose()
+          try
+            it_lazy.next()?
+            h.fail("direct next done" + tag')
+          end
+          h.assert_true(it_lazy._is_done(), "lazy done" + tag')
+          h.assert_false(it_lazy.has_next(), "done has_next 1" + tag')
+          h.assert_false(it_lazy.has_next(), "done has_next 2" + tag')
+          h.assert_eq[USize](stats.allocs, stats.frees, "lazy freed" + tag')
+        else
+          ok = false
+        end
+        r_lazy.dispose()
+
+        let r_d1 = Regex("a", jit)?
+        _CheckJit(h, r_d1, jit)
+        let it_d1 = r_d1.matches("aa")
+        h.assert_true(it_d1._is_pending(), "d1 pending" + tag')
+        r_d1.dispose()
+        h.assert_true(it_d1.has_next(), "d1 has_next 1" + tag')
+        h.assert_true(it_d1.has_next(), "d1 has_next 2" + tag')
+        h.assert_true(it_d1.next()? is RegexDisposed, "d1 disposed" + tag')
+        h.assert_false(it_d1.has_next(), "d1 done" + tag')
+        try
+          it_d1.next()?
+          h.fail("d1 next raises" + tag')
+        end
+
+        let r_d1_dir = Regex("a", jit)?
+        _CheckJit(h, r_d1_dir, jit)
+        let it_d1_dir = r_d1_dir.matches("aa")
+        h.assert_true(it_d1_dir._is_pending(), "d1_dir pending" + tag')
+        r_d1_dir.dispose()
+        h.assert_true(
+          it_d1_dir.next()? is RegexDisposed, "d1_dir direct next" + tag')
+        h.assert_false(it_d1_dir.has_next(), "d1_dir done" + tag')
+
+        stats.reset()
+        let r_d2 = Regex._create_with_ccontext("a", jit, cctx)?
+        _CheckJit(h, r_d2, jit)
+        let it_d2 = r_d2.matches("aa")
+        h.assert_true(it_d2.has_next(), "d2 cached match" + tag')
+        h.assert_true(stats.allocs > stats.frees, "d2 holds match" + tag')
+        let frees_before_dispose = stats.frees
+        r_d2.dispose()
+        let frees_after_regex = stats.frees
+        h.assert_true(
+          frees_after_regex > frees_before_dispose, "d2 regex freed" + tag')
+        h.assert_true(stats.allocs > stats.frees, "d2 match still held" + tag')
+        h.assert_true(it_d2.has_next(), "d2 still has_next" + tag')
+        h.assert_eq[USize](
+          stats.allocs, stats.frees, "d2 freed cached match" + tag')
+        h.assert_true(it_d2.has_next(), "d2 idempotent disposed" + tag')
+        h.assert_true(it_d2.next()? is RegexDisposed, "d2 yields err" + tag')
+        h.assert_false(it_d2.has_next(), "d2 exhausted" + tag')
+
+        stats.reset()
+        let r_d2_dir = Regex._create_with_ccontext("a", jit, cctx)?
+        _CheckJit(h, r_d2_dir, jit)
+        let it_d2_dir = r_d2_dir.matches("aa")
+        h.assert_true(it_d2_dir.has_next(), "d2_dir cached match" + tag')
+        r_d2_dir.dispose()
+        h.assert_true(
+          stats.allocs > stats.frees, "d2_dir match held before next" + tag')
+        h.assert_true(
+          it_d2_dir.next()? is RegexDisposed, "d2_dir direct next" + tag')
+        h.assert_eq[USize](
+          stats.allocs, stats.frees, "d2_dir freed cached match" + tag')
+        h.assert_false(it_d2_dir.has_next(), "d2_dir exhausted" + tag')
+
+        let r_mid1 = Regex("a", jit)?
+        _CheckJit(h, r_mid1, jit)
+        let it_mid1 = r_mid1.matches("aa")
+        let mm1 = _ExpectIterMatch(h, it_mid1.next()?, "mid1 m1" + tag')?
+        mm1.dispose()
+        h.assert_true(it_mid1._is_pending(), "mid1 pending" + tag')
+        r_mid1.dispose()
+        h.assert_true(it_mid1.has_next(), "mid1 has_next" + tag')
+        h.assert_true(it_mid1.next()? is RegexDisposed, "mid1 disposed" + tag')
+        h.assert_false(it_mid1.has_next(), "mid1 done" + tag')
+
+        let r_mid2 = Regex("a", jit)?
+        _CheckJit(h, r_mid2, jit)
+        let it_mid2 = r_mid2.matches("aa")
+        let mm2 = _ExpectIterMatch(h, it_mid2.next()?, "mid2 m1" + tag')?
+        mm2.dispose()
+        h.assert_true(it_mid2._is_pending(), "mid2 pending" + tag')
+        r_mid2.dispose()
+        h.assert_true(
+          it_mid2.next()? is RegexDisposed, "mid2 direct disposed" + tag')
+        h.assert_false(it_mid2.has_next(), "mid2 done" + tag')
+
+        let r_d3 = Regex("a", jit)?
+        _CheckJit(h, r_d3, jit)
+        let it_d3 = r_d3.matches("ab", 5)
+        h.assert_true(it_d3.has_next(), "d3 caches offset err" + tag')
+        h.assert_true(it_d3.has_next(), "d3 idempotent err" + tag')
+        r_d3.dispose()
+        h.assert_true(it_d3.has_next(), "d3 still has cached err" + tag')
+        h.assert_true(
+          it_d3.next()? is RegexInvalidOffset, "d3 yields cached err" + tag')
+        h.assert_false(it_d3.has_next(), "d3 done after err" + tag')
+
+        let r_d4 = Regex("a", jit)?
+        _CheckJit(h, r_d4, jit)
+        let it_err_done = r_d4.matches("ab", 5)
+        h.assert_true(
+          it_err_done.next()? is RegexInvalidOffset, "d4 direct err" + tag')
+        h.assert_false(it_err_done.has_next(), "d4 err done" + tag')
+
+        let it_norm_done = r_d4.matches("b")
+        h.assert_false(it_norm_done.has_next(), "d4 norm done" + tag')
+        r_d4.dispose()
+        h.assert_false(it_err_done.has_next(), "d4 err stays done" + tag')
+        h.assert_false(it_norm_done.has_next(), "d4 norm stays done" + tag')
+
+        let r_end = Regex("", jit)?
+        _CheckJit(h, r_end, jit)
+        let it_end = r_end.matches("a", 1)
+        let m_end = _ExpectIterMatch(h, it_end.next()?, "end match" + tag')?
+        h.assert_eq[USize](1, m_end.start_pos(), "end match start" + tag')
+        h.assert_eq[USize](1, m_end.end_pos_exclusive(), "end match end" + tag')
+        m_end.dispose()
+        h.assert_true(it_end._is_done(), "end straight to done" + tag')
+        r_end.dispose()
+        h.assert_false(it_end.has_next(), "end done ignores dispose" + tag')
+
+        let r_bytes = Regex("\\d+", jit)?
+        _CheckJit(h, r_bytes, jit)
+        let subj_bytes: Array[U8] val = "11-22-33".array()
+        let it_bytes = r_bytes.matches(subj_bytes, 3)
+        let got = Array[String]
+        for item in it_bytes do
+          match \exhaustive\ item
+          | let m: Match =>
+            got.push(m(0)?)
+            m.dispose()
+          | let err: RegexMatchError =>
+            h.fail("unexpected byte iter " + _ErrorTag(err) + tag')
+          end
+        end
+        h.assert_array_eq[String](["22"; "33"], got, "bytes offset" + tag')
+        r_bytes.dispose()
+      else
+        ok = false
+      end
+    end
+
+    @pcre2_compile_context_free_8(cctx)
+    @pcre2_general_context_free_8(gctx)
+    if not ok then
+      error
+    end

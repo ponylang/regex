@@ -12,8 +12,14 @@ actor Main
         Regex(
           RegexEscape.pattern(untrusted)
           where options = [RegexAnchored; RegexEndAnchored])?
-      env.out.print("matches itself: " + (exact == untrusted).string())
-      env.out.print("matches anything: " + (exact == "anything").string())
+      match \exhaustive\ exact.has_match(untrusted)
+      | let ok: Bool => env.out.print("matches itself: " + ok.string())
+      | let _: RegexMatchError => env.out.print("match error")
+      end
+      match \exhaustive\ exact.has_match("anything")
+      | let ok: Bool => env.out.print("matches anything: " + ok.string())
+      | let _: RegexMatchError => env.out.print("match error")
+      end
     end
 
     // Case-insensitive literal search works with RegexCaseless.
@@ -21,20 +27,30 @@ actor Main
       let query = "C++ (v2.0)"
       let search =
         Regex(RegexEscape.pattern(query) where options = [RegexCaseless])?
-      env.out.print(
-        "found query: " + (search == "Using c++ (V2.0) today").string())
+      match \exhaustive\ search.has_match("Using c++ (V2.0) today")
+      | let ok: Bool => env.out.print("found query: " + ok.string())
+      | let _: RegexMatchError => env.out.print("match error")
+      end
     end
 
     // Embed literal text inside a larger pattern and inside a `(?x)` pattern.
     try
       let prefix = "item[a.b]#1 "
       let r = Regex("\\A" + RegexEscape.pattern(prefix) + "\\d+\\z")?
-      env.out.print("matches prefixed id: " + (r == "item[a.b]#1 42").string())
+      match \exhaustive\ r.has_match("item[a.b]#1 42")
+      | let ok: Bool => env.out.print("matches prefixed id: " + ok.string())
+      | let _: RegexMatchError => env.out.print("match error")
+      end
 
       let extended =
         Regex("(?x) \\A " + RegexEscape.pattern(prefix) + " (\\d+) \\z")?
-      let m = extended("item[a.b]#1 99")?
-      env.out.print("extended capture: " + m(1)?)
+      match \exhaustive\ extended("item[a.b]#1 99")
+      | let m: Match =>
+        try env.out.print("extended capture: " + m(1)?) end
+        m.dispose()
+      | RegexNoMatch => None
+      | let _: RegexMatchError => env.out.print("match error")
+      end
     end
 
     // Wrap a non-empty escaped literal in `(?:...)` before quantifying it.
@@ -45,7 +61,13 @@ actor Main
           Regex(
             "(?:" + RegexEscape.pattern(unit) + ")+"
             where options = [RegexAnchored; RegexEndAnchored])?
-        env.out.print("matches a.ba.b: " + (repeated == "a.ba.b").string())
-        env.out.print("matches a.bb: " + (repeated == "a.bb").string())
+        match \exhaustive\ repeated.has_match("a.ba.b")
+        | let ok: Bool => env.out.print("matches a.ba.b: " + ok.string())
+        | let _: RegexMatchError => env.out.print("match error")
+        end
+        match \exhaustive\ repeated.has_match("a.bb")
+        | let ok: Bool => env.out.print("matches a.bb: " + ok.string())
+        | let _: RegexMatchError => env.out.print("match error")
+        end
       end
     end
