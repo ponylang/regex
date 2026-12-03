@@ -86,6 +86,10 @@ actor \nodoc\ Main is TestList
     test(_TestMatchFindNul)
     test(_TestMatchArrayU8)
     test(_TestOvectorBounds)
+    test.property(_TestScanReplacementMatchesPCRE2Prop)
+    test(_TestScanReplacementEdgeCases)
+    test(_TestReplaceFastPaths)
+    test.property(_TestReplacePathEquivalenceProp)
     ifdef windows and x86 then
       test(_TestWindowsJit)
     end
@@ -2333,6 +2337,27 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
         _ExpectReplace(
           h, r.replace(subj, expand_val), "replace expand" + tag')?
       h.assert_eq[String](expand_val, consume expanded, "replace expand" + tag')
+      let single_self =
+        _ExpectReplace(h, r.replace(subj, "$0"), "replace single $0" + tag')?
+      h.assert_eq[String](subj, consume single_self, "replace single $0" + tag')
+      let single_self_arr =
+        _ExpectReplaceBytes(
+          h,
+          r.replace[Array[U8] iso](subj, "$0"),
+          "replace single $0 arr" + tag')?
+      h.assert_array_eq[U8](
+        subj.array(), consume single_self_arr, "replace single $0 arr" + tag')
+      let single_dup =
+        _ExpectReplace(
+          h, r.replace(subj, "$0$0"), "replace single $0$0" + tag')?
+      h.assert_eq[String](two, consume single_dup, "replace single $0$0" + tag')
+      let single_dup_arr =
+        _ExpectReplaceBytes(
+          h,
+          r.replace[Array[U8] iso](subj, "$0$0"),
+          "replace single $0$0 arr" + tag')?
+      h.assert_array_eq[U8](
+        two.array(), consume single_dup_arr, "replace single $0$0 arr" + tag')
       let global_shrunk =
         _ExpectReplace(
           h, r.replace(two, "X" where global = true), "replace global" + tag')?
@@ -2355,6 +2380,23 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
           "replace grow then limit" + tag')?
       h.assert_eq[String](
         expand_two, consume grow_then_limit, "replace grow then limit" + tag')
+      let second_tpl_exp: String = "[c][" + subj + "]"
+      let second_tpl =
+        _ExpectReplace(
+          h,
+          r.replace("c" + subj, "[$0]" where global = true),
+          "replace 2nd tpl" + tag')?
+      h.assert_eq[String](
+        second_tpl_exp, consume second_tpl, "replace 2nd tpl" + tag')
+      let second_tpl_arr =
+        _ExpectReplaceBytes(
+          h,
+          r.replace[Array[U8] iso]("c" + subj, "[$0]" where global = true),
+          "replace 2nd tpl arr" + tag')?
+      h.assert_array_eq[U8](
+        second_tpl_exp.array(),
+        consume second_tpl_arr,
+        "replace 2nd tpl arr" + tag')
       r.dispose()
 
       let nullable = Regex("|(a|b)*c", jit)?
@@ -2374,6 +2416,22 @@ class \nodoc\ iso _TestJitStackLimit is UnitTest
           nullable.replace(subj, "X" where global = true),
           "nullable repl" + tag')?
       h.assert_eq[String]("XXX", consume null_replaced, "nullable repl" + tag')
+      let null_tpl_exp: String = "[][" + subj + "][]"
+      let null_tpl =
+        _ExpectReplace(
+          h,
+          nullable.replace(subj, "[$0]" where global = true),
+          "nullable repl tpl" + tag')?
+      h.assert_eq[String](
+        null_tpl_exp, consume null_tpl, "nullable repl tpl" + tag')
+      let null_tpl_arr =
+        _ExpectReplaceBytes(
+          h,
+          nullable.replace[Array[U8] iso](subj, "[$0]" where global = true),
+          "nullable repl tpl arr" + tag')?
+      h.assert_array_eq[U8](
+        null_tpl_exp.array(), consume null_tpl_arr, "nullable repl tpl arr" +
+          tag')
       nullable.dispose()
 
       let nomatch = Regex("^(a|b)*$", jit)?
@@ -2422,8 +2480,11 @@ class \nodoc\ iso _TestWindowsJit is UnitTest
 class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
   """
   Global `Regex.replace` follows `MatchIterator`'s PCRE2 10.47 step rule
-  across all PCRE2 versions, handles backreferences, buffer growth, offsets,
-  `Array[U8]`, and error paths, and frees every PCRE2 allocation.
+  across all PCRE2 versions and handles backreferences, buffer growth, offsets,
+  `Array[U8]`, and error paths. Literal single and global `replace` make no
+  extra PCRE2 allocations beyond matching (O(1) across matches), 63-byte
+  template expansions fit without retry, and `replace` frees every PCRE2
+  allocation on normal, error, and OOM paths.
   """
   fun name(): String => "regex/Regex.replace/global-consistency"
 
@@ -2798,12 +2859,85 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
     h.assert_false(cctx.is_null(), "compile context created")
 
     var alloc_ok = true
+    let a63: String = "a" * 63
+    let a64: String = "a" * 64
+    let a127: String = "a" * 127
     for jit in [true; false].values() do
       let tag': String = " jit=" + jit.string()
       try
         let ra = Regex._create_with_ccontext(",", jit, cctx)?
         try
           _CheckJit(h, ra, jit)
+
+          stats.reset()
+          h.assert_true(
+            _ExpectBool(h, ra.has_match("a,b"), "base has_match" + tag')?,
+            "base has_match" + tag')
+          let base_allocs = stats.allocs
+          h.assert_true(base_allocs > 0, "base allocs > 0" + tag')
+          h.assert_eq[USize](base_allocs, stats.frees, "base freed" + tag')
+
+          stats.reset()
+          let single_lit =
+            _ExpectReplace(
+              h, ra.replace("a,b", ";"), "alloc single lit" + tag')?
+          h.assert_eq[String]("a;b", consume single_lit, "single lit" + tag')
+          h.assert_eq[USize](
+            base_allocs, stats.allocs, "single lit allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "single lit freed" + tag')
+
+          stats.reset()
+          let single_lit_a =
+            _ExpectReplaceBytes(
+              h,
+              ra.replace[Array[U8] iso]("a,b", ";"),
+              "alloc single lit arr" + tag')?
+          h.assert_array_eq[U8](
+            "a;b".array(), consume single_lit_a, "single lit arr" + tag')
+          h.assert_eq[USize](
+            base_allocs, stats.allocs, "single lit arr allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "single lit arr freed" + tag')
+
+          stats.reset()
+          let empty_lit =
+            _ExpectReplace(h, ra.replace("a,b", ""), "alloc empty lit" + tag')?
+          h.assert_eq[String]("ab", consume empty_lit, "empty lit" + tag')
+          h.assert_eq[USize](
+            base_allocs, stats.allocs, "empty lit allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "empty lit freed" + tag')
+
+          stats.reset()
+          let empty_lit_a =
+            _ExpectReplaceBytes(
+              h,
+              ra.replace[Array[U8] iso]("a,b", ""),
+              "alloc empty lit arr" + tag')?
+          h.assert_array_eq[U8](
+            "ab".array(), consume empty_lit_a, "empty lit arr" + tag')
+          h.assert_eq[USize](
+            base_allocs, stats.allocs, "empty lit arr allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "empty lit arr freed" + tag')
+
+          stats.reset()
+          h.assert_true(
+            ra.replace("a,b", bad_utf8) is RegexInvalidReplacement,
+            "bad lit repl" + tag')
+          h.assert_eq[USize](base_allocs, stats.allocs, "bad lit allocs" + tag')
+          h.assert_eq[USize](stats.allocs, stats.frees, "bad lit freed" + tag')
+
+          stats.reset()
+          h.assert_true(
+            ra.replace[Array[U8] iso]("a,b", bad_utf8) is
+              RegexInvalidReplacement,
+            "bad lit repl arr" + tag')
+          h.assert_eq[USize](
+            base_allocs, stats.allocs, "bad lit arr allocs" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "bad lit arr freed" + tag')
 
           stats.reset()
           let one =
@@ -2813,7 +2947,8 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
               "alloc one" + tag')?
           h.assert_eq[String]("a;b", consume one, "alloc one" + tag')
           let one_allocs = stats.allocs
-          h.assert_true(one_allocs > 0, "alloc one > 0" + tag')
+          h.assert_eq[USize](
+            base_allocs, one_allocs, "alloc one == base" + tag')
           h.assert_eq[USize](one_allocs, stats.frees, "alloc one freed" + tag')
 
           stats.reset()
@@ -2824,7 +2959,22 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
               "alloc fifty" + tag')?
           h.assert_eq[String]("a;" * 50, consume fifty, "alloc fifty" + tag')
           h.assert_eq[USize](
+            one_allocs, stats.allocs, "alloc fifty O(1)" + tag')
+          h.assert_eq[USize](
             stats.allocs, stats.frees, "alloc fifty freed" + tag')
+
+          stats.reset()
+          let fifty_a =
+            _ExpectReplaceBytes(
+              h,
+              ra.replace[Array[U8] iso]("a," * 50, ";" where global = true),
+              "alloc fifty arr" + tag')?
+          h.assert_array_eq[U8](
+            ("a;" * 50).array(), consume fifty_a, "alloc fifty arr" + tag')
+          h.assert_eq[USize](
+            one_allocs, stats.allocs, "alloc fifty arr O(1)" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "alloc fifty arr freed" + tag')
 
           stats.reset()
           h.assert_true(
@@ -2846,22 +2996,305 @@ class \nodoc\ iso _TestGlobalReplaceConsistency is UnitTest
             "alloc bad repl" + tag')
           h.assert_eq[USize](stats.allocs, stats.frees, "bad repl freed" + tag')
 
+          stats.reset()
+          let single_tpl =
+            _ExpectReplace(h, ra.replace("a,b", "[$0]"), "single tpl" + tag')?
+          h.assert_eq[String]("a[,]b", consume single_tpl, "single tpl" + tag')
+          let single_tpl_allocs = stats.allocs
+          // Some PCRE2 builds do not allocate in pcre2_substitute_8.
+          let sub_allocates = single_tpl_allocs > base_allocs
+          if not sub_allocates then
+            h.log("pcre2_substitute_8 did not allocate" + tag')
+          end
+          h.assert_true(
+            single_tpl_allocs >= base_allocs, "single tpl >= base" + tag')
+          h.assert_eq[USize](
+            single_tpl_allocs, stats.frees, "single tpl freed" + tag')
+
+          stats.reset()
+          let single_tpl_a =
+            _ExpectReplaceBytes(
+              h,
+              ra.replace[Array[U8] iso]("a,b", "[$0]"),
+              "single tpl arr" + tag')?
+          h.assert_array_eq[U8](
+            "a[,]b".array(), consume single_tpl_a, "single tpl arr" + tag')
+          let single_tpl_a_allocs = stats.allocs
+          h.assert_eq[USize](
+            single_tpl_allocs, single_tpl_a_allocs, "single tpl arr eq" + tag')
+          h.assert_eq[USize](
+            single_tpl_a_allocs, stats.frees, "single tpl arr freed" + tag')
+
+          stats.reset()
+          let global_tpl =
+            _ExpectReplace(
+              h,
+              ra.replace("a,b,c", "[$0]" where global = true),
+              "global tpl" + tag')?
+          h.assert_eq[String](
+            "a[,]b[,]c", consume global_tpl, "global tpl" + tag')
+          let global_tpl_allocs = stats.allocs
+          if sub_allocates then
+            h.assert_true(
+              global_tpl_allocs > single_tpl_allocs,
+              "global tpl > single" + tag')
+          end
+          h.assert_eq[USize](
+            global_tpl_allocs, stats.frees, "global tpl freed" + tag')
+
+          stats.reset()
+          let global_tpl_a =
+            _ExpectReplaceBytes(
+              h,
+              ra.replace[Array[U8] iso]("a,b,c", "[$0]" where global = true),
+              "global tpl arr" + tag')?
+          h.assert_array_eq[U8](
+            "a[,]b[,]c".array(), consume global_tpl_a, "global tpl arr" + tag')
+          h.assert_eq[USize](
+            global_tpl_allocs, stats.allocs, "global tpl arr eq" + tag')
+          h.assert_eq[USize](
+            stats.allocs, stats.frees, "global tpl arr freed" + tag')
+
           var fail_idx: USize = 0
           while fail_idx < one_allocs do
             stats.reset()
             stats.fail_at = fail_idx
-            let oom_tag: String = "oom@" + fail_idx.string() + tag'
+            let oom_tag: String = "oom-lit@" + fail_idx.string() + tag'
             h.assert_true(
               ra.replace("a,b", ";" where global = true) is RegexEngineError,
               oom_tag)
             stats.fail_at = None
             h.assert_eq[USize](stats.allocs, stats.frees, oom_tag + " freed")
+
+            stats.reset()
+            stats.fail_at = fail_idx
+            let oom_tag_a: String = "oom-lit-arr@" + fail_idx.string() + tag'
+            h.assert_true(
+              ra.replace[Array[U8] iso]("a,b", ";" where global = true) is
+                RegexEngineError,
+              oom_tag_a)
+            stats.fail_at = None
+            h.assert_eq[USize](stats.allocs, stats.frees, oom_tag_a + " freed")
             fail_idx = fail_idx + 1
+          end
+
+          fail_idx = 0
+          while fail_idx < single_tpl_allocs do
+            stats.reset()
+            stats.fail_at = fail_idx
+            let oom_tag: String = "oom-stpl@" + fail_idx.string() + tag'
+            h.assert_true(
+              ra.replace("a,b", "[$0]") is RegexEngineError, oom_tag)
+            stats.fail_at = None
+            h.assert_eq[USize](stats.allocs, stats.frees, oom_tag + " freed")
+
+            stats.reset()
+            stats.fail_at = fail_idx
+            let oom_tag_a: String = "oom-stpl-arr@" + fail_idx.string() + tag'
+            h.assert_true(
+              ra.replace[Array[U8] iso]("a,b", "[$0]") is RegexEngineError,
+              oom_tag_a)
+            stats.fail_at = None
+            h.assert_eq[USize](stats.allocs, stats.frees, oom_tag_a + " freed")
+            fail_idx = fail_idx + 1
+          end
+
+          fail_idx = 0
+          while fail_idx < global_tpl_allocs do
+            stats.reset()
+            stats.fail_at = fail_idx
+            let oom_tag: String = "oom-gtpl@" + fail_idx.string() + tag'
+            h.assert_true(
+              ra.replace("a,b,c", "[$0]" where global = true) is
+                RegexEngineError,
+              oom_tag)
+            stats.fail_at = None
+            h.assert_eq[USize](stats.allocs, stats.frees, oom_tag + " freed")
+
+            stats.reset()
+            stats.fail_at = fail_idx
+            let oom_tag_a: String = "oom-gtpl-arr@" + fail_idx.string() + tag'
+            h.assert_true(
+              ra.replace[Array[U8] iso]("a,b,c", "[$0]" where global = true) is
+                RegexEngineError,
+              oom_tag_a)
+            stats.fail_at = None
+            h.assert_eq[USize](stats.allocs, stats.frees, oom_tag_a + " freed")
+            fail_idx = fail_idx + 1
+          end
+
+          let ra_plus = Regex._create_with_ccontext("a+", jit, cctx)?
+          try
+            _CheckJit(h, ra_plus, jit)
+
+            stats.reset()
+            let plus_small =
+              _ExpectReplace(
+                h, ra_plus.replace("a", "$0"), "plus small" + tag')?
+            h.assert_eq[String]("a", consume plus_small, "plus small" + tag')
+            let plus_small_allocs = stats.allocs
+            h.assert_eq[USize](
+              plus_small_allocs, stats.frees, "plus small freed" + tag')
+
+            stats.reset()
+            let plus_63 =
+              _ExpectReplace(h, ra_plus.replace(a63, "$0"), "plus 63" + tag')?
+            h.assert_eq[String](a63, consume plus_63, "plus 63" + tag')
+            h.assert_eq[USize](
+              plus_small_allocs, stats.allocs, "plus 63 no retry" + tag')
+            h.assert_eq[USize](
+              stats.allocs, stats.frees, "plus 63 freed" + tag')
+
+            stats.reset()
+            let plus_63_a =
+              _ExpectReplaceBytes(
+                h,
+                ra_plus.replace[Array[U8] iso](a63, "$0"),
+                "plus 63 arr" + tag')?
+            h.assert_array_eq[U8](
+              a63.array(), consume plus_63_a, "plus 63 arr" + tag')
+            h.assert_eq[USize](
+              plus_small_allocs, stats.allocs, "plus 63 arr no retry" + tag')
+            h.assert_eq[USize](
+              stats.allocs, stats.frees, "plus 63 arr freed" + tag')
+
+            stats.reset()
+            let plus_ov =
+              _ExpectReplace(h, ra_plus.replace(a64, "$0"), "plus 64" + tag')?
+            h.assert_eq[String](a64, consume plus_ov, "plus 64" + tag')
+            let plus_ov_allocs = stats.allocs
+            if sub_allocates then
+              h.assert_true(
+                plus_ov_allocs > plus_small_allocs, "plus 64 retried" + tag')
+            end
+            h.assert_eq[USize](
+              plus_ov_allocs, stats.frees, "plus 64 freed" + tag')
+
+            stats.reset()
+            let plus_ov_a =
+              _ExpectReplaceBytes(
+                h,
+                ra_plus.replace[Array[U8] iso](a64, "$0"),
+                "plus 64 arr" + tag')?
+            h.assert_array_eq[U8](
+              a64.array(), consume plus_ov_a, "plus 64 arr" + tag')
+            let plus_ov_a_allocs = stats.allocs
+            h.assert_eq[USize](
+              plus_ov_allocs, plus_ov_a_allocs, "plus 64 arr eq" + tag')
+            h.assert_eq[USize](
+              plus_ov_a_allocs, stats.frees, "plus 64 arr freed" + tag')
+
+            stats.reset()
+            let plus_127 =
+              _ExpectReplace(h, ra_plus.replace(a127, "$0"), "plus 127" + tag')?
+            h.assert_eq[String](a127, consume plus_127, "plus 127" + tag')
+            h.assert_eq[USize](
+              plus_ov_allocs, stats.allocs, "plus 127 single retry" + tag')
+            h.assert_eq[USize](
+              stats.allocs, stats.frees, "plus 127 freed" + tag')
+
+            stats.reset()
+            let plus_127_a =
+              _ExpectReplaceBytes(
+                h,
+                ra_plus.replace[Array[U8] iso](a127, "$0"),
+                "plus 127 arr" + tag')?
+            h.assert_array_eq[U8](
+              a127.array(), consume plus_127_a, "plus 127 arr" + tag')
+            h.assert_eq[USize](
+              plus_ov_allocs, stats.allocs, "plus 127 arr single retry" + tag')
+            h.assert_eq[USize](
+              stats.allocs, stats.frees, "plus 127 arr freed" + tag')
+
+            let tpl100: String = ("x" * 98) + "$0"
+            let exp100: String = ("x" * 98) + "aa"
+            stats.reset()
+            let long_tpl =
+              _ExpectReplace(
+                h, ra_plus.replace("aa", tpl100), "long tpl 100" + tag')?
+            h.assert_eq[String](exp100, consume long_tpl, "long tpl 100" + tag')
+            h.assert_eq[USize](
+              plus_small_allocs, stats.allocs, "long tpl 100 no retry" + tag')
+            h.assert_eq[USize](
+              stats.allocs, stats.frees, "long tpl 100 freed" + tag')
+
+            stats.reset()
+            let long_tpl_a =
+              _ExpectReplaceBytes(
+                h,
+                ra_plus.replace[Array[U8] iso]("aa", tpl100),
+                "long tpl 100 arr" + tag')?
+            h.assert_array_eq[U8](
+              exp100.array(), consume long_tpl_a, "long tpl 100 arr" + tag')
+            h.assert_eq[USize](
+              plus_small_allocs,
+              stats.allocs,
+              "long tpl 100 arr no retry" + tag')
+            h.assert_eq[USize](
+              stats.allocs, stats.frees, "long tpl 100 arr freed" + tag')
+
+            let exp101: String = ("x" * 98) + "aaa"
+            stats.reset()
+            let long_tpl_ov =
+              _ExpectReplace(
+                h, ra_plus.replace("aaa", tpl100), "long tpl 101" + tag')?
+            h.assert_eq[String](
+              exp101, consume long_tpl_ov, "long tpl 101" + tag')
+            if sub_allocates then
+              h.assert_true(
+                stats.allocs > plus_small_allocs,
+                "long tpl 101 retried" + tag')
+            end
+            h.assert_eq[USize](
+              stats.allocs, stats.frees, "long tpl 101 freed" + tag')
+
+            stats.reset()
+            let long_tpl_ov_a =
+              _ExpectReplaceBytes(
+                h,
+                ra_plus.replace[Array[U8] iso]("aaa", tpl100),
+                "long tpl 101 arr" + tag')?
+            h.assert_array_eq[U8](
+              exp101.array(), consume long_tpl_ov_a, "long tpl 101 arr" + tag')
+            if sub_allocates then
+              h.assert_true(
+                stats.allocs > plus_small_allocs,
+                "long tpl 101 arr retried" + tag')
+            end
+            h.assert_eq[USize](
+              stats.allocs, stats.frees, "long tpl 101 arr freed" + tag')
+
+            var ov_fail: USize = 0
+            while ov_fail < plus_ov_allocs do
+              stats.reset()
+              stats.fail_at = ov_fail
+              let oom_tag: String = "oom-ov@" + ov_fail.string() + tag'
+              h.assert_true(
+                ra_plus.replace(a64, "$0") is RegexEngineError, oom_tag)
+              stats.fail_at = None
+              h.assert_eq[USize](stats.allocs, stats.frees, oom_tag + " freed")
+
+              stats.reset()
+              stats.fail_at = ov_fail
+              let oom_tag_a: String = "oom-ov-arr@" + ov_fail.string() + tag'
+              h.assert_true(
+                ra_plus.replace[Array[U8] iso](a64, "$0") is RegexEngineError,
+                oom_tag_a)
+              stats.fail_at = None
+              h.assert_eq[USize](
+                stats.allocs, stats.frees, oom_tag_a + " freed")
+              ov_fail = ov_fail + 1
+            end
+          else
+            alloc_ok = false
+          then
+            ra_plus.dispose()
           end
         else
           alloc_ok = false
+        then
+          ra.dispose()
         end
-        ra.dispose()
       else
         alloc_ok = false
       end
@@ -4869,11 +5302,23 @@ class \nodoc\ iso _TestCrossMethodErrorProp is Property[(Array[U8] val, USize)]
       | RegexNoMatch => "none"
       | let err: RegexReplaceError => _ErrorTag(err)
       end
+    let ts_tag: String =
+      match \exhaustive\ r.replace(s, "[$0]", off)
+      | let _: String iso => "match"
+      | RegexNoMatch => "none"
+      | let err: RegexReplaceError => _ErrorTag(err)
+      end
+    let tg_tag: String =
+      match \exhaustive\ r.replace(s, "[$0]", off where global = true)
+      | let _: String iso => "match"
+      | RegexNoMatch => "none"
+      | let err: RegexReplaceError => _ErrorTag(err)
+      end
     if (hm_tag != a_tag) or (it_tag != a_tag) or (rs_tag != a_tag) or
-      (rg_tag != a_tag)
+      (rg_tag != a_tag) or (ts_tag != a_tag) or (tg_tag != a_tag)
     then
       return "mismatch:" + a_tag + "/" + hm_tag + "/" + it_tag + "/" +
-        rs_tag + "/" + rg_tag
+        rs_tag + "/" + rg_tag + "/" + ts_tag + "/" + tg_tag
     end
     let bad_rep_exp: String =
       if a_tag == "match" then "invalid-replacement" else a_tag end
@@ -4889,8 +5334,24 @@ class \nodoc\ iso _TestCrossMethodErrorProp is Property[(Array[U8] val, USize)]
       | RegexNoMatch => "none"
       | let err: RegexReplaceError => _ErrorTag(err)
       end
-    if (brs_tag != bad_rep_exp) or (brg_tag != bad_rep_exp) then
-      return "mismatch:bad-rep:" + bad_rep_exp + "/" + brs_tag + "/" + brg_tag
+    let bad_lit: Array[U8] val = recover val [as U8: 0xFF] end
+    let bls_tag: String =
+      match \exhaustive\ r.replace(s, bad_lit, off)
+      | let _: String iso => "match"
+      | RegexNoMatch => "none"
+      | let err: RegexReplaceError => _ErrorTag(err)
+      end
+    let blg_tag: String =
+      match \exhaustive\ r.replace(s, bad_lit, off where global = true)
+      | let _: String iso => "match"
+      | RegexNoMatch => "none"
+      | let err: RegexReplaceError => _ErrorTag(err)
+      end
+    if (brs_tag != bad_rep_exp) or (brg_tag != bad_rep_exp) or
+      (bls_tag != bad_rep_exp) or (blg_tag != bad_rep_exp)
+    then
+      return "mismatch:bad-rep:" + bad_rep_exp + "/" + brs_tag + "/" + brg_tag +
+        "/" + bls_tag + "/" + blg_tag
     end
     let sp_tag: String =
       match \exhaustive\ r.split(s, off)
@@ -5408,4 +5869,1413 @@ class \nodoc\ iso _TestOvectorBounds is UnitTest
       then
         @pcre2_match_data_free_8(m)
       end
+    end
+
+class \nodoc\ iso _TestScanReplacementMatchesPCRE2Prop
+  is Property[Array[U8] val]
+  """
+  `_ScanReplacement` agrees with PCRE2 on replacement UTF-8 validation and
+  literal bytes across generated valid UTF-8, invalid UTF-8, `$`, and arbitrary
+  byte sequences, for both `Array[U8]` and `String`.
+  """
+  fun name(): String => "regex/_ScanReplacement/matches-pcre2"
+
+  fun gen(): Generator[Array[U8] val] =>
+    let raw_byte_gen =
+      Generators.frequency[U8](
+        [ (1, Generators.unit[U8](0))
+          (2, Generators.unit[U8]('$'))
+          (3, Generators.u8(1, 0x7F))
+          (4, Generators.u8(0x80, 0xBF))
+          (2, Generators.u8(0xC2, 0xDF))
+          (2, Generators.u8(0xE0, 0xEF))
+          (2, Generators.u8(0xF0, 0xF4))
+          (2, Generators.one_of[U8]([0xC0; 0xC1]))
+          (2, Generators.u8(0xF5, 0xFF)) ])
+    let raw_bytes_gen =
+      Generators.array_of[U8](raw_byte_gen where from = 0, to = 16)
+        .map[Array[U8] val]({(arr: Array[U8]): Array[U8] val => arr.clone() })
+    let non_dollar_ascii_gen =
+      Generators.frequency[U8](
+        [ (1, Generators.u8(0, 0x23))
+          (3, Generators.u8(0x25, 0x7F)) ])
+        .map[String]({(b: U8): String =>
+          String.from_array(recover val [b] end)
+        })
+    let lit_chunk_gen =
+      Generators.frequency[String](
+        [ (3, non_dollar_ascii_gen)
+          (3, _UnicodeScalarGen()) ])
+    let valid_lit_gen =
+      Generators.array_of[String](lit_chunk_gen where from = 0, to = 8)
+        .map[Array[U8] val]({(parts: Array[String]): Array[U8] val =>
+          let out = recover String end
+          for p in parts.values() do
+            out.append(p)
+          end
+          let s: String = consume out
+          s.array()
+        })
+    let tpl_chunk_gen =
+      Generators.frequency[String](
+        [ (2, Generators.one_of[String](["$0"; "$1"; "$$"; "${a}"; "${bad"]))
+          (2, lit_chunk_gen) ])
+    let valid_tpl_gen =
+      Generators.array_of[String](tpl_chunk_gen where from = 1, to = 6)
+        .map[Array[U8] val]({(parts: Array[String]): Array[U8] val =>
+          let out = recover String end
+          for p in parts.values() do
+            out.append(p)
+          end
+          let s: String = consume out
+          s.array()
+        })
+    let edge_samples: Array[Array[U8] val] val =
+      [ recover val [0xC0; 0x80] end
+        recover val [0xC1; 0xBF] end
+        recover val [0xE0; 0x9F; 0xBF] end
+        recover val [0xED; 0xA0; 0x80] end
+        recover val [0xED; 0xBF; 0xBF] end
+        recover val [0xEF; 0xBF; 0xBE] end
+        recover val [0xEF; 0xBF; 0xBF] end
+        recover val [0xF0; 0x8F; 0xBF; 0xBF] end
+        recover val [0xF4; 0x8F; 0xBF; 0xBF] end
+        recover val [0xF4; 0x90; 0x80; 0x80] end
+        recover val [0xF5; 0x80; 0x80; 0x80] end
+        recover val [0x80] end
+        recover val [0xC2] end
+        recover val [0xE2; 0x82] end
+        recover val [0xF0; 0x90; 0x80] end
+        recover val [0xFF; '$'; '0'] end
+        recover val [0xC2; '$'; '0'] end
+        recover val ['$'; '0'; 0xFF] end
+        recover val ['a'; 0xE0; 0x80; 0x80; '$'; '0'] end ]
+    Generators.frequency[Array[U8] val](
+      [ (3, valid_lit_gen)
+        (2, valid_tpl_gen)
+        (3, raw_bytes_gen)
+        (2, Generators.one_of[Array[U8] val](edge_samples)) ])
+
+  fun property(sample: Array[U8] val, h: PropertyHelper) ? =>
+    let kind_arr = _ScanReplacement(sample)
+    let kind_str = _ScanReplacement(String.from_array(sample))
+    h.assert_true(kind_arr is kind_str, "Array[U8] and String scan agree")
+
+    let code = _Compile("a", 0)
+    if code.is_null() then
+      h.fail("oracle compile failed")
+      error
+    end
+    let m = @pcre2_match_data_create_from_pattern_8(code, Pointer[U8])
+    if m.is_null() then
+      @pcre2_code_free_8(code)
+      h.fail("oracle match data alloc failed")
+      error
+    end
+
+    try
+      let subj = "a"
+      (let mrc, let used_opts) =
+        _PCRE2Match.match_into(code, m, subj.cpointer(), subj.size(), 0, 0)
+      h.assert_true(mrc > 0, "oracle match failed")
+
+      let rep_buf = String(63)
+      match \exhaustive\ kind_arr
+      | _ReplacementLiteral =>
+        var has_dollar = false
+        for b in sample.values() do
+          if b == '$' then has_dollar = true end
+        end
+        h.assert_false(has_dollar, "literal contains '$'")
+        let rc =
+          _PCRE2Match.expand_replacement(
+            code,
+            m,
+            subj.cpointer(),
+            subj.size(),
+            0,
+            used_opts,
+            _NonNullPtr(sample),
+            sample.size(),
+            rep_buf)
+        h.assert_true(rc > 0, "PCRE2 rejected _ReplacementLiteral")
+        let actual_lit: String = rep_buf.clone()
+        h.assert_array_eq[U8](
+          sample, actual_lit.array(), "PCRE2 literal bytes differ")
+      | _ReplacementInvalidUtf8 =>
+        let rc =
+          _PCRE2Match.expand_replacement(
+            code,
+            m,
+            subj.cpointer(),
+            subj.size(),
+            0,
+            used_opts,
+            _NonNullPtr(sample),
+            sample.size(),
+            rep_buf)
+        let is_utf8_err =
+          (rc <= _PCRE2.err_utf8_err1()) and (rc >= _PCRE2.err_utf8_err21())
+        h.assert_true(
+          is_utf8_err,
+          "expected PCRE2 UTF-8 error for _ReplacementInvalidUtf8, got " +
+            rc.string())
+        h.assert_true(
+          _ClassifyReplaceError(rc) is RegexInvalidReplacement,
+          "classified as RegexInvalidReplacement")
+      | _ReplacementTemplate =>
+        var dollar_idx: (USize | None) = None
+        var i: USize = 0
+        while i < sample.size() do
+          if sample(i)? == '$' then
+            dollar_idx = i
+            break
+          end
+          i = i + 1
+        end
+        match \exhaustive\ dollar_idx
+        | let idx: USize =>
+          let prefix: Array[U8] val = sample.trim(0, idx)
+          let rc =
+            _PCRE2Match.expand_replacement(
+              code,
+              m,
+              subj.cpointer(),
+              subj.size(),
+              0,
+              used_opts,
+              _NonNullPtr(prefix),
+              prefix.size(),
+              rep_buf)
+          h.assert_true(rc > 0, "prefix before first '$' not valid UTF-8")
+          let actual_pre: String = rep_buf.clone()
+          h.assert_array_eq[U8](
+            prefix, actual_pre.array(), "prefix bytes before first '$'")
+        | None =>
+          h.fail("_ReplacementTemplate without '$'")
+        end
+      end
+    else
+      error
+    then
+      @pcre2_match_data_free_8(m)
+      @pcre2_code_free_8(code)
+    end
+
+class \nodoc\ iso _TestScanReplacementEdgeCases is UnitTest
+  """
+  Explicit RFC 3629 UTF-8 and `$` boundary cases for `_ScanReplacement` on both
+  `Array[U8]` and `String`.
+  """
+  fun name(): String => "regex/_ScanReplacement/edge-cases"
+
+  fun _assert_kind(
+    h: TestHelper,
+    bytes: Array[U8] val,
+    expected: _ReplacementKind,
+    msg: String)
+  =>
+    h.assert_true(_ScanReplacement(bytes) is expected, msg + " (Array)")
+    h.assert_true(
+      _ScanReplacement(String.from_array(bytes)) is expected,
+      msg + " (String)")
+
+  fun apply(h: TestHelper) =>
+    _assert_kind(h, recover val Array[U8] end, _ReplacementLiteral, "empty")
+    var ascii_b: U8 = 0
+    while ascii_b < 0x80 do
+      let b = ascii_b
+      if b != '$' then
+        _assert_kind(
+          h,
+          recover val [b] end,
+          _ReplacementLiteral,
+          "ascii " + b.string())
+      end
+      ascii_b = ascii_b + 1
+    end
+    _assert_kind(h, "\\&{}%".array(), _ReplacementLiteral, "non-$ punct")
+    _assert_kind(h, recover val [0xC2; 0x80] end, _ReplacementLiteral, "U+0080")
+    _assert_kind(h, recover val [0xDF; 0xBF] end, _ReplacementLiteral, "U+07FF")
+    _assert_kind(
+      h, recover val [0xE0; 0xA0; 0x80] end, _ReplacementLiteral, "U+0800")
+    _assert_kind(
+      h, recover val [0xED; 0x9F; 0xBF] end, _ReplacementLiteral, "U+D7FF")
+    _assert_kind(
+      h, recover val [0xEE; 0x80; 0x80] end, _ReplacementLiteral, "U+E000")
+    _assert_kind(
+      h, recover val [0xEF; 0xB7; 0x90] end, _ReplacementLiteral, "U+FDD0")
+    _assert_kind(
+      h, recover val [0xEF; 0xBF; 0xBE] end, _ReplacementLiteral, "U+FFFE")
+    _assert_kind(
+      h, recover val [0xEF; 0xBF; 0xBF] end, _ReplacementLiteral, "U+FFFF")
+    _assert_kind(
+      h,
+      recover val [0xEF; 0xBC; 0x84] end,
+      _ReplacementLiteral,
+      "fullwidth $ U+FF04")
+    _assert_kind(
+      h,
+      recover val [0xF0; 0x90; 0x80; 0x80] end,
+      _ReplacementLiteral,
+      "U+10000")
+    _assert_kind(
+      h,
+      recover val [0xF1; 0x80; 0x80; 0x80] end,
+      _ReplacementLiteral,
+      "U+40000")
+    _assert_kind(
+      h,
+      recover val [0xF3; 0xBF; 0xBF; 0xBF] end,
+      _ReplacementLiteral,
+      "U+FFFFF")
+    _assert_kind(
+      h,
+      recover val [0xF4; 0x8F; 0xBF; 0xBF] end,
+      _ReplacementLiteral,
+      "U+10FFFF")
+    _assert_kind(h, "é€😀a".array(), _ReplacementLiteral, "multi-cp valid")
+
+    _assert_kind(
+      h, recover val [0x80] end, _ReplacementInvalidUtf8, "lone cont 80")
+    _assert_kind(
+      h, recover val [0xBF] end, _ReplacementInvalidUtf8, "lone cont BF")
+    _assert_kind(
+      h, recover val [0xC0; 0x80] end, _ReplacementInvalidUtf8, "overlong C0")
+    _assert_kind(
+      h, recover val [0xC1; 0xBF] end, _ReplacementInvalidUtf8, "overlong C1")
+    _assert_kind(h, recover val [0xC2] end, _ReplacementInvalidUtf8, "trunc 2b")
+    _assert_kind(
+      h, recover val [0xC2; 0x7F] end, _ReplacementInvalidUtf8, "bad 2b cont")
+    _assert_kind(
+      h,
+      recover val [0xC2; 0xC0] end,
+      _ReplacementInvalidUtf8,
+      "bad 2b cont high")
+    _assert_kind(
+      h,
+      recover val [0xE0; 0x9F; 0xBF] end,
+      _ReplacementInvalidUtf8,
+      "overlong 3b")
+    _assert_kind(
+      h,
+      recover val [0xE2; 0x7F; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "bad 3b cont b1 low")
+    _assert_kind(
+      h,
+      recover val [0xE2; 0xC0; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "bad 3b cont b1 high")
+    _assert_kind(
+      h,
+      recover val [0xE2; 0x82; 0x7F] end,
+      _ReplacementInvalidUtf8,
+      "bad 3b cont b2 low")
+    _assert_kind(
+      h,
+      recover val [0xE2; 0x82; 0xC0] end,
+      _ReplacementInvalidUtf8,
+      "bad 3b cont b2 high")
+    _assert_kind(
+      h,
+      recover val [0xED; 0xA0; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "surrogate D800")
+    _assert_kind(
+      h,
+      recover val [0xED; 0xBF; 0xBF] end,
+      _ReplacementInvalidUtf8,
+      "surrogate DFFF")
+    _assert_kind(
+      h, recover val [0xE2] end, _ReplacementInvalidUtf8, "trunc 3b 1")
+    _assert_kind(
+      h, recover val [0xE2; 0x82] end, _ReplacementInvalidUtf8, "trunc 3b 2")
+    _assert_kind(
+      h,
+      recover val [0xF0; 0x8F; 0xBF; 0xBF] end,
+      _ReplacementInvalidUtf8,
+      "overlong 4b")
+    _assert_kind(
+      h,
+      recover val [0xF1; 0x7F; 0x80; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "bad 4b cont b1 low")
+    _assert_kind(
+      h,
+      recover val [0xF1; 0xC0; 0x80; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "bad 4b cont b1 high")
+    _assert_kind(
+      h,
+      recover val [0xF1; 0x80; 0x7F; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "bad 4b cont b2 low")
+    _assert_kind(
+      h,
+      recover val [0xF1; 0x80; 0xC0; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "bad 4b cont b2 high")
+    _assert_kind(
+      h,
+      recover val [0xF1; 0x80; 0x80; 0x7F] end,
+      _ReplacementInvalidUtf8,
+      "bad 4b cont b3 low")
+    _assert_kind(
+      h,
+      recover val [0xF1; 0x80; 0x80; 0xC0] end,
+      _ReplacementInvalidUtf8,
+      "bad 4b cont b3 high")
+    _assert_kind(
+      h,
+      recover val [0xF4; 0x90; 0x80; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "U+110000")
+    _assert_kind(
+      h,
+      recover val [0xF5; 0x80; 0x80; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "F5 lead")
+    _assert_kind(
+      h, recover val [0xF0] end, _ReplacementInvalidUtf8, "trunc 4b 1")
+    _assert_kind(
+      h, recover val [0xF0; 0x90] end, _ReplacementInvalidUtf8, "trunc 4b 2")
+    _assert_kind(
+      h,
+      recover val [0xF0; 0x90; 0x80] end,
+      _ReplacementInvalidUtf8,
+      "trunc 4b 3")
+    _assert_kind(
+      h,
+      recover val [0xC3; 0xA9; 0xFF] end,
+      _ReplacementInvalidUtf8,
+      "2b then bad")
+    _assert_kind(
+      h,
+      recover val [0xE2; 0x82; 0xAC; 0xFF] end,
+      _ReplacementInvalidUtf8,
+      "3b then bad")
+    _assert_kind(
+      h,
+      recover val [0xF0; 0x9F; 0x98; 0x80; 0xFF] end,
+      _ReplacementInvalidUtf8,
+      "4b then bad")
+
+    _assert_kind(h, "$".array(), _ReplacementTemplate, "bare $")
+    _assert_kind(h, "a$0b".array(), _ReplacementTemplate, "valid + $")
+    _assert_kind(h, "é$0".array(), _ReplacementTemplate, "2b + $")
+    _assert_kind(h, "€$0".array(), _ReplacementTemplate, "3b + $")
+    _assert_kind(h, "😀$0".array(), _ReplacementTemplate, "4b + $")
+    _assert_kind(
+      h,
+      recover val ['$'; '0'; 0xFF] end,
+      _ReplacementTemplate,
+      "$ before invalid UTF-8")
+    _assert_kind(
+      h,
+      recover val [0xFF; '$'; '0'] end,
+      _ReplacementInvalidUtf8,
+      "invalid UTF-8 before $")
+    _assert_kind(
+      h,
+      recover val [0xC2; '$'; '0'] end,
+      _ReplacementInvalidUtf8,
+      "incomplete 2b before $")
+    _assert_kind(
+      h,
+      recover val [0xE2; '$'; '0'] end,
+      _ReplacementInvalidUtf8,
+      "incomplete 3b b1 before $")
+    _assert_kind(
+      h,
+      recover val [0xE2; 0x82; '$'] end,
+      _ReplacementInvalidUtf8,
+      "incomplete 3b b2 before $")
+    _assert_kind(
+      h,
+      recover val [0xF0; '$'; '0'; '0'] end,
+      _ReplacementInvalidUtf8,
+      "incomplete 4b b1 before $")
+    _assert_kind(
+      h,
+      recover val [0xF0; 0x90; '$'; '0'] end,
+      _ReplacementInvalidUtf8,
+      "incomplete 4b b2 before $")
+    _assert_kind(
+      h,
+      recover val [0xF0; 0x90; 0x80; '$'] end,
+      _ReplacementInvalidUtf8,
+      "incomplete 4b b3 before $")
+
+    let trim_before_dollar: String = "ab$0".trim(0, 2)
+    let trim_before_bad: String =
+      String.from_array(recover val [as U8: 'a'; 0xFF] end).trim(0, 1)
+    let trim_mid_dollar: String = "x$0y".trim(1, 3)
+    h.assert_false(trim_before_dollar.is_null_terminated(), "trim lit non-nul")
+    h.assert_false(trim_before_bad.is_null_terminated(), "trim bad non-nul")
+    h.assert_false(trim_mid_dollar.is_null_terminated(), "trim tpl non-nul")
+    h.assert_true(
+      _ScanReplacement(trim_before_dollar) is _ReplacementLiteral,
+      "trimmed String before $")
+    h.assert_true(
+      _ScanReplacement(trim_before_bad) is _ReplacementLiteral,
+      "trimmed String before 0xFF")
+    h.assert_true(
+      _ScanReplacement(trim_mid_dollar) is _ReplacementTemplate,
+      "trimmed String with $")
+    h.assert_true(
+      _ScanReplacement("ab$0".array().trim(0, 2)) is _ReplacementLiteral,
+      "trimmed Array before $")
+    h.assert_true(
+      _ScanReplacement(
+        (recover val [as U8: 'a'; 0xFF] end).trim(0, 1)) is
+        _ReplacementLiteral,
+      "trimmed Array before 0xFF")
+    h.assert_true(
+      _ScanReplacement("x$0y".array().trim(1, 3)) is _ReplacementTemplate,
+      "trimmed Array with $")
+
+class \nodoc\ iso _TestReplaceFastPaths is UnitTest
+  """
+  `_AppendBytes.pair`, `_triple`, and `from_triple` concatenate slices and
+  reject size overflows. Literal and template `Regex.replace` handle NUL bytes,
+  offsets, buffer growth and shrinking, `\K`, empty matches, anchors, and
+  invalid replacements across `String iso` and `Array[U8] iso` in JIT and
+  interpreter modes.
+  """
+  fun name(): String => "regex/Regex.replace/fast-paths"
+
+  fun _assert_triple_str(
+    h: TestHelper,
+    init: String,
+    p1: String,
+    p2: String,
+    p3: String,
+    msg: String)
+  =>
+    let s1_ptr = if p1.size() == 0 then Pointer[U8] else p1.cpointer() end
+    let s2_ptr = if p2.size() == 0 then Pointer[U8] else p2.cpointer() end
+    let s3_ptr = if p3.size() == 0 then Pointer[U8] else p3.cpointer() end
+    match \exhaustive\ _AppendBytes._triple[String iso](
+      recover String .> append(init) end,
+      s1_ptr,
+      p1.size(),
+      s2_ptr,
+      p2.size(),
+      s3_ptr,
+      p3.size())
+    | let out: String iso =>
+      h.assert_eq[String](init + p1 + p2 + p3, consume out, msg + " (String)")
+    | RegexEngineError =>
+      h.fail(msg + " (String) returned RegexEngineError")
+    end
+
+  fun _assert_triple_arr(
+    h: TestHelper,
+    init: String,
+    p1: String,
+    p2: String,
+    p3: String,
+    msg: String)
+  =>
+    let s1_ptr = if p1.size() == 0 then Pointer[U8] else p1.cpointer() end
+    let s2_ptr = if p2.size() == 0 then Pointer[U8] else p2.cpointer() end
+    let s3_ptr = if p3.size() == 0 then Pointer[U8] else p3.cpointer() end
+    match \exhaustive\ _AppendBytes._triple[Array[U8] iso](
+      recover Array[U8] .> append(init) end,
+      s1_ptr,
+      p1.size(),
+      s2_ptr,
+      p2.size(),
+      s3_ptr,
+      p3.size())
+    | let out: Array[U8] iso =>
+      h.assert_array_eq[U8](
+        (init + p1 + p2 + p3).array(), consume out, msg + " (Array)")
+    | RegexEngineError =>
+      h.fail(msg + " (Array) returned RegexEngineError")
+    end
+
+  fun apply(h: TestHelper) ? =>
+    let combos: Array[(String, String, String, String)] val =
+      [ ("", "", "", "")
+        ("", "a", "", "")
+        ("", "", "b", "")
+        ("", "", "", "c")
+        ("", "a", "b", "")
+        ("", "a", "", "c")
+        ("", "", "b", "c")
+        ("pre:", "aa", "bb", "cc")
+        ("pre:", "x" * 40, "y" * 40, "z" * 40) ]
+    for (init, p1, p2, p3) in combos.values() do
+      let tag': String = "triple " + init + "/" + p1.size().string() + "/" +
+        p2.size().string() + "/" + p3.size().string()
+      _assert_triple_str(h, init, p1, p2, p3, tag')
+      _assert_triple_arr(h, init, p1, p2, p3, tag')
+    end
+
+    h.assert_true(
+      _AppendBytes._triple[String iso](
+        recover String end,
+        "".cpointer(),
+        USize.max_value(),
+        "".cpointer(),
+        1,
+        "".cpointer(),
+        0) is RegexEngineError,
+      "triple String len1+len2 overflow")
+    h.assert_true(
+      _AppendBytes._triple[String iso](
+        recover String end,
+        "".cpointer(),
+        USize.max_value(),
+        "".cpointer(),
+        0,
+        "".cpointer(),
+        1) is RegexEngineError,
+      "triple String add12+len3 overflow")
+    h.assert_true(
+      _AppendBytes._triple[String iso](
+        recover String .> append("ab") end,
+        "".cpointer(),
+        USize.max_value() - 3,
+        "".cpointer(),
+        0,
+        "".cpointer(),
+        0) is RegexEngineError,
+      "triple String near max")
+    h.assert_true(
+      _AppendBytes._triple[String iso](
+        recover String .> append("ab") end,
+        "".cpointer(),
+        USize.max_value() - 1,
+        "".cpointer(),
+        0,
+        "".cpointer(),
+        0) is RegexEngineError,
+      "triple String cur+add overflow")
+    h.assert_true(
+      _AppendBytes._triple[Array[U8] iso](
+        recover Array[U8] end,
+        "".cpointer(),
+        USize.max_value(),
+        "".cpointer(),
+        1,
+        "".cpointer(),
+        0) is RegexEngineError,
+      "triple Array len1+len2 overflow")
+    h.assert_true(
+      _AppendBytes._triple[Array[U8] iso](
+        recover Array[U8] end,
+        "".cpointer(),
+        USize.max_value(),
+        "".cpointer(),
+        0,
+        "".cpointer(),
+        1) is RegexEngineError,
+      "triple Array add12+len3 overflow")
+    h.assert_true(
+      _AppendBytes._triple[Array[U8] iso](
+        recover Array[U8] .> append("ab") end,
+        "".cpointer(),
+        USize.max_value() - 1,
+        "".cpointer(),
+        0,
+        "".cpointer(),
+        0) is RegexEngineError,
+      "triple Array cur+add overflow")
+    h.assert_true(
+      _AppendBytes.pair[Array[U8] iso](
+        recover Array[U8] .> append("ab") end,
+        "x".cpointer(),
+        1,
+        "".cpointer(),
+        USize.max_value()) is RegexEngineError,
+      "pair Array len1+len2 overflow")
+    h.assert_true(
+      _AppendBytes.from_triple[String iso](
+        "".cpointer(),
+        USize.max_value(),
+        "".cpointer(),
+        1,
+        "".cpointer(),
+        0) is RegexEngineError,
+      "from_triple String ov1")
+    h.assert_true(
+      _AppendBytes.from_triple[String iso](
+        "".cpointer(),
+        USize.max_value(),
+        "".cpointer(),
+        0,
+        "".cpointer(),
+        1) is RegexEngineError,
+      "from_triple String ov2")
+    h.assert_true(
+      _AppendBytes.from_triple[String iso](
+        "".cpointer(),
+        USize.max_value() - 1,
+        "".cpointer(),
+        0,
+        "".cpointer(),
+        0) is RegexEngineError,
+      "from_triple String above max space")
+    h.assert_true(
+      _AppendBytes.from_triple[Array[U8] iso](
+        "".cpointer(),
+        USize.max_value(),
+        "".cpointer(),
+        1,
+        "".cpointer(),
+        0) is RegexEngineError,
+      "from_triple Array ov1")
+    h.assert_true(
+      _AppendBytes.from_triple[Array[U8] iso](
+        "".cpointer(),
+        USize.max_value(),
+        "".cpointer(),
+        0,
+        "".cpointer(),
+        1) is RegexEngineError,
+      "from_triple Array ov2")
+
+    let bad_utf8: String = String.from_array(recover val [as U8: 0xFF] end)
+    let bad_prefix: String =
+      String.from_array(recover val [as U8: 0xFF; 'a'; 'z'; 'a'] end)
+    let nul_subj: String =
+      String.from_array(
+        recover val [as U8: 'x'; 0x00; 'a'; 0x00; 'a'; 0x00; 'y'] end)
+    let nul_lit: String =
+      String.from_array(recover val [as U8: 'p'; 0x00; 'q'] end)
+    let nul_lit_exp_s: String =
+      String.from_array(
+        recover val
+          [as U8: 'x'; 0x00; 'p'; 0x00; 'q'; 0x00; 'a'; 0x00; 'y']
+        end)
+    let nul_lit_exp_g: String =
+      String.from_array(
+        recover val
+          [as U8: 'x'; 0x00; 'p'; 0x00; 'q'; 0x00; 'p'; 0x00; 'q'; 0x00; 'y']
+        end)
+    let nul_tpl: String =
+      String.from_array(recover val [as U8: '['; 0x00; '$'; '0'; 0x00; ']'] end)
+    let nul_tpl_exp_s: String =
+      String.from_array(
+        recover val
+          [ as U8: 'x'; 0x00; '['; 0x00; 'a'; 0x00; ']'; 0x00; 'a'; 0x00; 'y' ]
+        end)
+    let nul_tpl_exp_g: String =
+      String.from_array(
+        recover val
+          [ as U8: 'x'; 0x00; '['; 0x00; 'a'; 0x00; ']'; 0x00; '['; 0x00; 'a'
+            0x00; ']'; 0x00; 'y' ]
+        end)
+    let hundred_a: String = "a" * 100
+    let two_hundred_a: String = "a" * 200
+    let aba_bytes: Array[U8] val = "aba".array()
+    let tpl_bytes: Array[U8] val = "$0/$1/$$/${g}".array()
+    let empty_arr: Array[U8] val = recover val Array[U8] end
+    let shrink_subj: String = ("x" * 2048) + "key=foo " + ("y" * 2048)
+
+    for jit in [true; false].values() do
+      let tag': String = " jit=" + jit.string()
+
+      let r_a = Regex("(?<g>a)", jit)?
+      _CheckJit(h, r_a, jit)
+      for global in [false; true].values() do
+        let g_tag: String = " g=" + global.string() + tag'
+
+        let lit_val: String = "\\&{}%😀"
+        let exp_lit: String =
+          if global then lit_val + "b" + lit_val else lit_val + "ba" end
+        let ls =
+          _ExpectReplace(
+            h,
+            r_a.replace("aba", lit_val where global = global),
+            "lit s" + g_tag)?
+        h.assert_eq[String](exp_lit, consume ls, "lit s" + g_tag)
+        let la =
+          _ExpectReplaceBytes(
+            h,
+            r_a.replace[Array[U8] iso]("aba", lit_val where global = global),
+            "lit a" + g_tag)?
+        h.assert_array_eq[U8](exp_lit.array(), consume la, "lit a" + g_tag)
+        let lab =
+          _ExpectReplace(
+            h,
+            r_a.replace(aba_bytes, lit_val.array() where global = global),
+            "lit arr-in s" + g_tag)?
+        h.assert_eq[String](exp_lit, consume lab, "lit arr-in s" + g_tag)
+        let laa =
+          _ExpectReplaceBytes(
+            h,
+            r_a.replace[Array[U8] iso](
+              aba_bytes, lit_val.array() where global = global),
+            "lit arr-in a" + g_tag)?
+        h.assert_array_eq[U8](
+          exp_lit.array(), consume laa, "lit arr-in a" + g_tag)
+
+        let es =
+          _ExpectReplace(
+            h, r_a.replace("a", "" where global = global), "empty s" + g_tag)?
+        h.assert_eq[String]("", consume es, "empty s" + g_tag)
+        let ea =
+          _ExpectReplaceBytes(
+            h,
+            r_a.replace[Array[U8] iso]("a", "" where global = global),
+            "empty a" + g_tag)?
+        h.assert_array_eq[U8](empty_arr, consume ea, "empty a" + g_tag)
+
+        let exp_tpl = if global then "a/a/$/ab" + "a/a/$/a" else "a/a/$/aba" end
+        let ts =
+          _ExpectReplace(
+            h,
+            r_a.replace("aba", "$0/$1/$$/${g}" where global = global),
+            "tpl s" + g_tag)?
+        h.assert_eq[String](exp_tpl, consume ts, "tpl s" + g_tag)
+        let ta =
+          _ExpectReplaceBytes(
+            h,
+            r_a.replace[Array[U8] iso](
+              "aba", "$0/$1/$$/${g}" where global = global),
+            "tpl a" + g_tag)?
+        h.assert_array_eq[U8](exp_tpl.array(), consume ta, "tpl a" + g_tag)
+        let t_in_s =
+          _ExpectReplace(
+            h,
+            r_a.replace(aba_bytes, tpl_bytes where global = global),
+            "tpl arr-in s" + g_tag)?
+        h.assert_eq[String](exp_tpl, consume t_in_s, "tpl arr-in s" + g_tag)
+        let t_in_a =
+          _ExpectReplaceBytes(
+            h,
+            r_a.replace[Array[U8] iso](
+              aba_bytes, tpl_bytes where global = global),
+            "tpl arr-in a" + g_tag)?
+        h.assert_array_eq[U8](
+          exp_tpl.array(), consume t_in_a, "tpl arr-in a" + g_tag)
+
+        h.assert_true(
+          r_a.replace("a", bad_utf8 where global = global) is
+            RegexInvalidReplacement,
+          "bad lit s" + g_tag)
+        h.assert_true(
+          r_a.replace[Array[U8] iso]("a", bad_utf8 where global = global) is
+            RegexInvalidReplacement,
+          "bad lit a" + g_tag)
+        h.assert_true(
+          r_a.replace("a", "$0" + bad_utf8 where global = global) is
+            RegexInvalidReplacement,
+          "bad tpl after $ s" + g_tag)
+        h.assert_true(
+          r_a.replace[Array[U8] iso](
+            "a", "$0" + bad_utf8 where global = global) is
+            RegexInvalidReplacement,
+          "bad tpl after $ a" + g_tag)
+        h.assert_true(
+          r_a.replace("a", bad_utf8 + "$0" where global = global) is
+            RegexInvalidReplacement,
+          "bad tpl before $ s" + g_tag)
+        h.assert_true(
+          r_a.replace[Array[U8] iso](
+            "a", bad_utf8 + "$0" where global = global) is
+            RegexInvalidReplacement,
+          "bad tpl before $ a" + g_tag)
+        h.assert_true(
+          r_a.replace("a", "${bad" where global = global) is
+            RegexInvalidReplacement,
+          "bad tpl syntax s" + g_tag)
+        h.assert_true(
+          r_a.replace[Array[U8] iso]("a", "${bad" where global = global) is
+            RegexInvalidReplacement,
+          "bad tpl syntax a" + g_tag)
+        h.assert_true(
+          r_a.replace("a", "$99" where global = global) is
+            RegexInvalidReplacement,
+          "bad tpl group s" + g_tag)
+        h.assert_true(
+          r_a.replace[Array[U8] iso]("a", "$99" where global = global) is
+            RegexInvalidReplacement,
+          "bad tpl group a" + g_tag)
+        h.assert_true(
+          r_a.replace("bbb", bad_utf8 where global = global) is RegexNoMatch,
+          "nomatch bad lit" + g_tag)
+        h.assert_true(
+          r_a.replace("bbb", "${bad" where global = global) is RegexNoMatch,
+          "nomatch bad tpl" + g_tag)
+
+        let bp_lit_exp: String =
+          if global then
+            String.from_array(recover val [as U8: 0xFF; 'X'; 'z'; 'X'] end)
+          else
+            String.from_array(recover val [as U8: 0xFF; 'X'; 'z'; 'a'] end)
+          end
+        let bpls =
+          _ExpectReplace(
+            h,
+            r_a.replace(bad_prefix, "X", 1 where global = global),
+            "bad_prefix lit s" + g_tag)?
+        h.assert_eq[String](
+          bp_lit_exp, consume bpls, "bad_prefix lit s" + g_tag)
+        let bpla =
+          _ExpectReplaceBytes(
+            h,
+            r_a.replace[Array[U8] iso](
+              bad_prefix, "X", 1 where global = global),
+            "bad_prefix lit a" + g_tag)?
+        h.assert_array_eq[U8](
+          bp_lit_exp.array(), consume bpla, "bad_prefix lit a" + g_tag)
+
+        let bp_tpl_exp: String =
+          if global then
+            String.from_array(
+              recover val [as U8: 0xFF; '['; 'a'; ']'; 'z'; '['; 'a'; ']'] end)
+          else
+            String.from_array(
+              recover val [as U8: 0xFF; '['; 'a'; ']'; 'z'; 'a'] end)
+          end
+        let bpts =
+          _ExpectReplace(
+            h,
+            r_a.replace(bad_prefix, "[$0]", 1 where global = global),
+            "bad_prefix tpl s" + g_tag)?
+        h.assert_eq[String](
+          bp_tpl_exp, consume bpts, "bad_prefix tpl s" + g_tag)
+        let bpta =
+          _ExpectReplaceBytes(
+            h,
+            r_a.replace[Array[U8] iso](
+              bad_prefix, "[$0]", 1 where global = global),
+            "bad_prefix tpl a" + g_tag)?
+        h.assert_array_eq[U8](
+          bp_tpl_exp.array(), consume bpta, "bad_prefix tpl a" + g_tag)
+
+        let nul_lit_exp = if global then nul_lit_exp_g else nul_lit_exp_s end
+        let nls =
+          _ExpectReplace(
+            h,
+            r_a.replace(nul_subj, nul_lit where global = global),
+            "nul lit s" + g_tag)?
+        h.assert_eq[String](nul_lit_exp, consume nls, "nul lit s" + g_tag)
+        let nla =
+          _ExpectReplaceBytes(
+            h,
+            r_a.replace[Array[U8] iso](nul_subj, nul_lit where global = global),
+            "nul lit a" + g_tag)?
+        h.assert_array_eq[U8](
+          nul_lit_exp.array(), consume nla, "nul lit a" + g_tag)
+
+        let nul_tpl_exp = if global then nul_tpl_exp_g else nul_tpl_exp_s end
+        let ns =
+          _ExpectReplace(
+            h,
+            r_a.replace(nul_subj, nul_tpl where global = global),
+            "nul tpl s" + g_tag)?
+        h.assert_eq[String](nul_tpl_exp, consume ns, "nul tpl s" + g_tag)
+        let na =
+          _ExpectReplaceBytes(
+            h,
+            r_a.replace[Array[U8] iso](nul_subj, nul_tpl where global = global),
+            "nul tpl a" + g_tag)?
+        h.assert_array_eq[U8](
+          nul_tpl_exp.array(), consume na, "nul tpl a" + g_tag)
+      end
+      r_a.dispose()
+
+      let r_plus = Regex("a+", jit)?
+      _CheckJit(h, r_plus, jit)
+      let ov_s: String val =
+        _ExpectReplace(
+          h, r_plus.replace(hundred_a, "$0$0"), "ov single s" + tag')?
+      h.assert_eq[String](two_hundred_a, ov_s, "ov single s" + tag')
+      h.assert_eq[USize](200, ov_s.space(), "ov single s exact space" + tag')
+      let ov_a: Array[U8] val =
+        _ExpectReplaceBytes(
+          h,
+          r_plus.replace[Array[U8] iso](hundred_a, "$0$0"),
+          "ov single a" + tag')?
+      h.assert_array_eq[U8](two_hundred_a.array(), ov_a, "ov single a" + tag')
+
+      for n in [as USize: 62; 63; 64; 127; 128].values() do
+        let sub: String = "a" * n
+        let bt: String = "b=" + n.string() + tag'
+        let bs = _ExpectReplace(h, r_plus.replace(sub, "$0"), bt + " s")?
+        h.assert_eq[String](sub, consume bs, bt + " s")
+        let ba =
+          _ExpectReplaceBytes(
+            h, r_plus.replace[Array[U8] iso](sub, "$0"), bt + " a")?
+        h.assert_array_eq[U8](sub.array(), consume ba, bt + " a")
+      end
+
+      let trim_lit_v: String = "XY$0".trim(0, 2)
+      let trim_bad_v: String =
+        String.from_array(recover val [as U8: 'Z'; 0xFF] end).trim(0, 1)
+      let trim_tpl_v: String = "x$0y".trim(1, 3)
+      h.assert_false(trim_lit_v.is_null_terminated(), "rep trim lit non-nul")
+      h.assert_false(trim_bad_v.is_null_terminated(), "rep trim bad non-nul")
+      h.assert_false(trim_tpl_v.is_null_terminated(), "rep trim tpl non-nul")
+      let t_lit_r =
+        _ExpectReplace(h, r_plus.replace("aa", trim_lit_v), "trim lit" + tag')?
+      h.assert_eq[String]("XY", consume t_lit_r, "trim lit" + tag')
+      let t_lit_a =
+        _ExpectReplaceBytes(
+          h,
+          r_plus.replace[Array[U8] iso]("aa", trim_lit_v),
+          "trim lit a" + tag')?
+      h.assert_array_eq[U8]("XY".array(), consume t_lit_a, "trim lit a" + tag')
+      let t_bad_r =
+        _ExpectReplace(h, r_plus.replace("aa", trim_bad_v), "trim bad" + tag')?
+      h.assert_eq[String]("Z", consume t_bad_r, "trim bad" + tag')
+      let t_bad_a =
+        _ExpectReplaceBytes(
+          h,
+          r_plus.replace[Array[U8] iso]("aa", trim_bad_v),
+          "trim bad a" + tag')?
+      h.assert_array_eq[U8]("Z".array(), consume t_bad_a, "trim bad a" + tag')
+      let t_tpl_r =
+        _ExpectReplace(h, r_plus.replace("aa", trim_tpl_v), "trim tpl" + tag')?
+      h.assert_eq[String]("aa", consume t_tpl_r, "trim tpl" + tag')
+      let t_tpl_a =
+        _ExpectReplaceBytes(
+          h,
+          r_plus.replace[Array[U8] iso]("aa", trim_tpl_v),
+          "trim tpl a" + tag')?
+      h.assert_array_eq[U8]("aa".array(), consume t_tpl_a, "trim tpl a" + tag')
+      r_plus.dispose()
+
+      let r_shrink = Regex("(?s).*key=(\\w+).*", jit)?
+      _CheckJit(h, r_shrink, jit)
+      let sh_s: String val =
+        _ExpectReplace(
+          h, r_shrink.replace(shrink_subj, "$1"), "shrink s" + tag')?
+      h.assert_eq[String]("foo", sh_s, "shrink s" + tag')
+      h.assert_true(sh_s.space() <= 64, "shrink s bounded space" + tag')
+      let sh_a: Array[U8] val =
+        _ExpectReplaceBytes(
+          h,
+          r_shrink.replace[Array[U8] iso](shrink_subj, "$1"),
+          "shrink a" + tag')?
+      h.assert_array_eq[U8]("foo".array(), sh_a, "shrink a" + tag')
+      h.assert_true(sh_a.space() <= 64, "shrink a bounded space" + tag')
+      r_shrink.dispose()
+
+      let r_emp = Regex("a()", jit)?
+      _CheckJit(h, r_emp, jit)
+      let emps =
+        _ExpectReplace(h, r_emp.replace("a", "$1"), "emp tpl s" + tag')?
+      h.assert_eq[String]("", consume emps, "emp tpl s" + tag')
+      let empa =
+        _ExpectReplaceBytes(
+          h, r_emp.replace[Array[U8] iso]("a", "$1"), "emp tpl a" + tag')?
+      h.assert_array_eq[U8](empty_arr, consume empa, "emp tpl a" + tag')
+      r_emp.dispose()
+
+      let r_k = Regex("a\\Kb", jit)?
+      _CheckJit(h, r_k, jit)
+      let kls =
+        _ExpectReplace(h, r_k.replace("xabz", "Y", 1), "k lit s" + tag')?
+      h.assert_eq[String]("xaYz", consume kls, "k lit s" + tag')
+      let kla =
+        _ExpectReplaceBytes(
+          h, r_k.replace[Array[U8] iso]("xabz", "Y", 1), "k lit a" + tag')?
+      h.assert_array_eq[U8]("xaYz".array(), consume kla, "k lit a" + tag')
+      let kts =
+        _ExpectReplace(h, r_k.replace("xabz", "[$0]", 1), "k tpl s" + tag')?
+      h.assert_eq[String]("xa[b]z", consume kts, "k tpl s" + tag')
+      let kta =
+        _ExpectReplaceBytes(
+          h, r_k.replace[Array[U8] iso]("xabz", "[$0]", 1), "k tpl a" + tag')?
+      h.assert_array_eq[U8]("xa[b]z".array(), consume kta, "k tpl a" + tag')
+      r_k.dispose()
+
+      let r_star = Regex("a*", jit)?
+      let r_zero = Regex("", jit)?
+      _CheckJit(h, r_star, jit)
+      _CheckJit(h, r_zero, jit)
+      for global in [false; true].values() do
+        let g_tag: String = " g=" + global.string() + tag'
+
+        let zs_str =
+          _ExpectReplace(
+            h,
+            r_zero.replace("", "[$0]" where global = global),
+            "z str" + g_tag)?
+        h.assert_eq[String]("[]", consume zs_str, "z str" + g_tag)
+        let zs_arr =
+          _ExpectReplaceBytes(
+            h,
+            r_zero.replace[Array[U8] iso](
+              empty_arr, "[$0]" where global = global),
+            "z arr" + g_tag)?
+        h.assert_array_eq[U8]("[]".array(), consume zs_arr, "z arr" + g_tag)
+
+        let exp_s0 = if global then "[]b[]b[]" else "[]bb" end
+        let s0_s =
+          _ExpectReplace(
+            h,
+            r_star.replace("bb", "[$0]", 0 where global = global),
+            "star 0 s" + g_tag)?
+        h.assert_eq[String](exp_s0, consume s0_s, "star 0 s" + g_tag)
+        let s0_a =
+          _ExpectReplaceBytes(
+            h,
+            r_star.replace[Array[U8] iso](
+              "bb", "[$0]", 0 where global = global),
+            "star 0 a" + g_tag)?
+        h.assert_array_eq[U8](exp_s0.array(), consume s0_a, "star 0 a" + g_tag)
+
+        let exp_s1 = if global then "b[]b[]" else "b[]b" end
+        let s1_s =
+          _ExpectReplace(
+            h,
+            r_star.replace("bb", "[$0]", 1 where global = global),
+            "star 1 s" + g_tag)?
+        h.assert_eq[String](exp_s1, consume s1_s, "star 1 s" + g_tag)
+        let s1_a =
+          _ExpectReplaceBytes(
+            h,
+            r_star.replace[Array[U8] iso](
+              "bb", "[$0]", 1 where global = global),
+            "star 1 a" + g_tag)?
+        h.assert_array_eq[U8](exp_s1.array(), consume s1_a, "star 1 a" + g_tag)
+
+        let s2_s =
+          _ExpectReplace(
+            h,
+            r_star.replace("bb", "[$0]", 2 where global = global),
+            "star 2 s" + g_tag)?
+        h.assert_eq[String]("bb[]", consume s2_s, "star 2 s" + g_tag)
+        let s2_a =
+          _ExpectReplaceBytes(
+            h,
+            r_star.replace[Array[U8] iso](
+              "bb", "[$0]", 2 where global = global),
+            "star 2 a" + g_tag)?
+        h.assert_array_eq[U8]("bb[]".array(), consume s2_a, "star 2 a" + g_tag)
+      end
+      r_star.dispose()
+      r_zero.dispose()
+
+      let r_anc = Regex("a", jit where options = [RegexAnchored])?
+      let r_end = Regex("a", jit where options = [RegexEndAnchored])?
+      _CheckJit(h, r_anc, jit)
+      _CheckJit(h, r_end, jit)
+      for global in [false; true].values() do
+        let g_tag: String = " g=" + global.string() + tag'
+
+        let exp_anc0 = if global then "[a][a]ba" else "[a]aba" end
+        let anc0_s =
+          _ExpectReplace(
+            h,
+            r_anc.replace("aaba", "[$0]", 0 where global = global),
+            "anc 0 s" + g_tag)?
+        h.assert_eq[String](exp_anc0, consume anc0_s, "anc 0 s" + g_tag)
+        let anc0_a =
+          _ExpectReplaceBytes(
+            h,
+            r_anc.replace[Array[U8] iso](
+              "aaba", "[$0]", 0 where global = global),
+            "anc 0 a" + g_tag)?
+        h.assert_array_eq[U8](
+          exp_anc0.array(), consume anc0_a, "anc 0 a" + g_tag)
+
+        let anc1_s =
+          _ExpectReplace(
+            h,
+            r_anc.replace("ba", "[$0]", 1 where global = global),
+            "anc 1 s" + g_tag)?
+        h.assert_eq[String]("b[a]", consume anc1_s, "anc 1 s" + g_tag)
+        let anc1_a =
+          _ExpectReplaceBytes(
+            h,
+            r_anc.replace[Array[U8] iso](
+              "ba", "[$0]", 1 where global = global),
+            "anc 1 a" + g_tag)?
+        h.assert_array_eq[U8]("b[a]".array(), consume anc1_a, "anc 1 a" + g_tag)
+
+        let end0_s =
+          _ExpectReplace(
+            h,
+            r_end.replace("baa", "[$0]", 0 where global = global),
+            "end 0 s" + g_tag)?
+        h.assert_eq[String]("ba[a]", consume end0_s, "end 0 s" + g_tag)
+        let end0_a =
+          _ExpectReplaceBytes(
+            h,
+            r_end.replace[Array[U8] iso](
+              "baa", "[$0]", 0 where global = global),
+            "end 0 a" + g_tag)?
+        h.assert_array_eq[U8](
+          "ba[a]".array(), consume end0_a, "end 0 a" + g_tag)
+
+        let end1_s =
+          _ExpectReplace(
+            h,
+            r_end.replace("baa", "[$0]", 1 where global = global),
+            "end 1 s" + g_tag)?
+        h.assert_eq[String]("ba[a]", consume end1_s, "end 1 s" + g_tag)
+        let end1_a =
+          _ExpectReplaceBytes(
+            h,
+            r_end.replace[Array[U8] iso](
+              "baa", "[$0]", 1 where global = global),
+            "end 1 a" + g_tag)?
+        h.assert_array_eq[U8](
+          "ba[a]".array(), consume end1_a, "end 1 a" + g_tag)
+      end
+      r_anc.dispose()
+      r_end.dispose()
+    end
+
+    // Allocation counts do not detect retries on PCRE2 builds where
+    // pcre2_substitute_8 does not allocate.
+    let exp_code = _Compile("a+", 0)
+    if exp_code.is_null() then
+      h.fail("expand_replacement compile failed")
+      error
+    end
+    let exp_m = @pcre2_match_data_create_from_pattern_8(exp_code, Pointer[U8])
+    if exp_m.is_null() then
+      @pcre2_code_free_8(exp_code)
+      h.fail("expand_replacement match data alloc failed")
+      error
+    end
+    let tpl_self: String = "$0"
+    let direct_cases: Array[(USize, USize)] val =
+      [ (USize(63), USize(63))
+        (USize(64), USize(127))
+        (USize(127), USize(127)) ]
+    for (n, expected_space) in direct_cases.values() do
+      let sub: String = "a" * n
+      (let mrc, let mopts) =
+        _PCRE2Match.match_into(
+          exp_code, exp_m, sub.cpointer(), sub.size(), 0, 0)
+      h.assert_true(mrc > 0, "direct expand match " + n.string())
+      let rep_buf = String(63)
+      let rc =
+        _PCRE2Match.expand_replacement(
+          exp_code,
+          exp_m,
+          sub.cpointer(),
+          sub.size(),
+          0,
+          mopts,
+          tpl_self.cpointer(),
+          tpl_self.size(),
+          rep_buf)
+      h.assert_true(rc > 0, "direct expand rc " + n.string())
+      h.assert_eq[String](sub, rep_buf.clone(), "direct expand " + n.string())
+      h.assert_eq[USize](
+        expected_space, rep_buf.space(), "direct expand space " + n.string())
+    end
+    let err_sub: String = "a"
+    (let emrc, let emopts) =
+      _PCRE2Match.match_into(
+        exp_code, exp_m, err_sub.cpointer(), err_sub.size(), 0, 0)
+    h.assert_true(emrc > 0, "direct expand err match")
+    let bad_tpl: String = "xyz${bad"
+    let err_buf = String(63)
+    let err_rc =
+      _PCRE2Match.expand_replacement(
+        exp_code,
+        exp_m,
+        err_sub.cpointer(),
+        err_sub.size(),
+        0,
+        emopts,
+        bad_tpl.cpointer(),
+        bad_tpl.size(),
+        err_buf)
+    h.assert_true(err_rc <= 0, "direct expand err rc")
+    h.assert_eq[USize](0, err_buf.size(), "direct expand err size")
+    h.assert_true(err_buf.is_null_terminated(), "direct expand err nul")
+    @pcre2_match_data_free_8(exp_m)
+    @pcre2_code_free_8(exp_code)
+
+class \nodoc\ iso _TestReplacePathEquivalenceProp
+  is Property[(Array[U8] val, Array[U8] val, USize)]
+  """
+  Literal and PCRE2 template replacements return the same outcomes and bytes
+  across single and global `Regex.replace`, `String iso` and `Array[U8] iso`
+  outputs, and JIT and interpreter modes.
+  """
+  fun name(): String => "regex/Regex.replace/path-equivalence"
+
+  fun gen(): Generator[(Array[U8] val, Array[U8] val, USize)] =>
+    let subj_chunk_gen =
+      Generators.frequency[String](
+        [ (3, Generators.one_of[String](["a"; "b"; ","; "\0"]))
+          (2, _UnicodeScalarGen()) ])
+    let subj_gen =
+      Generators.array_of[String](subj_chunk_gen where from = 0, to = 8)
+        .map[Array[U8] val]({(parts: Array[String]): Array[U8] val =>
+          let out = recover String end
+          for p in parts.values() do
+            out.append(p)
+          end
+          let s: String = consume out
+          s.array()
+        })
+    let non_dollar_ascii_gen =
+      Generators.frequency[U8](
+        [ (1, Generators.u8(0, 0x23))
+          (3, Generators.u8(0x25, 0x7F)) ])
+        .map[String]({(b: U8): String =>
+          String.from_array(recover val [b] end)
+        })
+    let lit_chunk_gen =
+      Generators.frequency[String](
+        [ (3, non_dollar_ascii_gen)
+          (2, _UnicodeScalarGen()) ])
+    let short_lit_gen =
+      Generators.array_of[String](lit_chunk_gen where from = 0, to = 6)
+        .map[Array[U8] val]({(parts: Array[String]): Array[U8] val =>
+          let out = recover String end
+          for p in parts.values() do
+            out.append(p)
+          end
+          let s: String = consume out
+          s.array()
+        })
+    let long_lit_gen =
+      Generators.usize(64, 100)
+        .map[Array[U8] val]({(n: USize): Array[U8] val => ("x" * n).array() })
+    let lit_gen =
+      Generators.frequency[Array[U8] val](
+        [ (4, short_lit_gen)
+          (1, long_lit_gen) ])
+    Generators.zip2[Array[U8] val, Array[U8] val](subj_gen, lit_gen)
+      .flat_map[(Array[U8] val, Array[U8] val, USize)](
+        {(pair: (Array[U8] val, Array[U8] val))
+          : Generator[(Array[U8] val, Array[U8] val, USize)]
+        =>
+          (let subj, let lit) = pair
+          let n = subj.size()
+          let boundaries: Array[USize] val =
+            recover val
+              let bs = Array[USize]
+              var i: USize = 0
+              while i < n do
+                try
+                  if (subj(i)? and 0xC0) != 0x80 then
+                    bs.push(i)
+                  end
+                else
+                  _Unreachable()
+                end
+                i = i + 1
+              end
+              bs .> push(n)
+            end
+          let off_gen =
+            Generators.frequency[USize](
+              [ (4, Generators.unit[USize](0))
+                (5, Generators.one_of[USize](boundaries))
+                (1, Generators.usize(0, n)) ])
+          off_gen.map[(Array[U8] val, Array[U8] val, USize)](
+            {(off: USize): (Array[U8] val, Array[U8] val, USize) =>
+              (subj, lit, off)
+            })
+        })
+
+  fun _outcome_bytes(
+    res: (String iso | Array[U8] iso | RegexNoMatch | RegexReplaceError))
+    : (Array[U8] val | String)
+  =>
+    match \exhaustive\ consume res
+    | let s: String iso =>
+      let sv: String val = consume s
+      sv.array()
+    | let a: Array[U8] iso => consume a
+    | RegexNoMatch => "nomatch"
+    | let err: RegexReplaceError => _ErrorTag(err)
+    end
+
+  fun _assert_same(
+    h: PropertyHelper,
+    expected: (Array[U8] val | String),
+    actual: (Array[U8] val | String),
+    msg: String)
+  =>
+    match (expected, actual)
+    | (let e: Array[U8] val, let a: Array[U8] val) =>
+      h.assert_array_eq[U8](e, a, msg)
+    | (let e: String, let a: String) =>
+      h.assert_eq[String](e, a, msg)
+    else
+      h.fail("outcome kind mismatch: " + msg)
+    end
+
+  fun _oracle_replace(
+    r: Regex box,
+    subj: Array[U8] val,
+    lit: Array[U8] val,
+    off: USize,
+    global: Bool)
+    : (Array[U8] val | String)
+  =>
+    let it = r.matches(subj, off)
+    if not it.has_next() then
+      return "nomatch"
+    end
+    let out = recover Array[U8] end
+    var copy_from: USize = 0
+    for item in it do
+      match \exhaustive\ item
+      | let m: Match =>
+        let start = m.start_pos()
+        let finish = m.end_pos_exclusive()
+        m.dispose()
+        out.append(subj.trim(copy_from, start))
+        out.append(lit)
+        copy_from = finish
+        if not global then
+          break
+        end
+      | let err: RegexMatchError =>
+        return _ErrorTag(err)
+      end
+    end
+    out.append(subj.trim(copy_from, subj.size()))
+    consume out
+
+  fun property(
+    sample: (Array[U8] val, Array[U8] val, USize),
+    h: PropertyHelper)
+    ?
+  =>
+    (let subj, let lit, let off) = sample
+    let tpl: Array[U8] val =
+      recover val
+        Array[U8](lit.size() + 4) .> append("${1}") .> append(lit)
+      end
+    let patterns: Array[String] val = ["(?:a)()"; "(?:a*)()"; "(?:a|,)()"]
+    for pat in patterns.values() do
+      let r_jit = Regex(pat, true)?
+      let r_int = Regex(pat, false)?
+      _CheckJit(h, r_jit, true)
+      _CheckJit(h, r_int, false)
+      for global in [false; true].values() do
+        let g_tag: String = pat + " g=" + global.string()
+        let expected = _oracle_replace(r_int, subj, lit, off, global)
+        let engines = [(r_jit, " jit=true"); (r_int, " jit=false")]
+        for (r, j_name) in engines.values() do
+          let tag': String = g_tag + j_name
+          let lit_s =
+            _outcome_bytes(r.replace(subj, lit, off where global = global))
+          let lit_a =
+            _outcome_bytes(
+              r.replace[Array[U8] iso](subj, lit, off where global = global))
+          let tpl_s =
+            _outcome_bytes(r.replace(subj, tpl, off where global = global))
+          let tpl_a =
+            _outcome_bytes(
+              r.replace[Array[U8] iso](subj, tpl, off where global = global))
+          _assert_same(h, expected, lit_s, "oracle vs lit s " + tag')
+          _assert_same(h, expected, lit_a, "oracle vs lit a " + tag')
+          _assert_same(h, expected, tpl_s, "oracle vs tpl s " + tag')
+          _assert_same(h, expected, tpl_a, "oracle vs tpl a " + tag')
+        end
+      end
+      r_jit.dispose()
+      r_int.dispose()
     end

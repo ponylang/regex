@@ -232,6 +232,14 @@ primitive _NonNullPtr
     let p = seq.cpointer()
     if p.is_null() then "".cpointer() else p end
 
+primitive _StringMaxSpace
+  """
+  Maximum `space()` that `String.reserve` can satisfy. `String.reserve` caps
+  its allocation at `USize.max_value() - 1` and reserves one byte for the
+  trailing NUL terminator.
+  """
+  fun apply(): USize => USize.max_value() - 2
+
 primitive _AppendBytes
   fun apply[A: (ResizableSeq[U8] iso & ByteSeq iso)](
     out: A,
@@ -239,40 +247,7 @@ primitive _AppendBytes
     len: USize)
     : (A^ | RegexEngineError)
   =>
-    if len == 0 then
-      return consume out
-    end
-    iftype A <: String iso then
-      recover
-        let s: String ref = consume out
-        let cur = s.size()
-        (let next_len, let ov) = cur.addc(len)
-        if ov or (next_len > (USize.max_value() - 2)) then
-          return RegexEngineError
-        end
-        s.reserve(next_len)
-        s.truncate(cur)
-        if s.space() < next_len then return RegexEngineError end
-        @memcpy(s.cpointer(cur), src, len)
-        s.truncate(next_len)
-        s
-      end
-    elseif A <: Array[U8] iso then
-      recover
-        let a: Array[U8] ref = consume out
-        let cur = a.size()
-        (let next_len, let ov) = cur.addc(len)
-        if ov then return RegexEngineError end
-        a.reserve(next_len)
-        if a.space() < next_len then return RegexEngineError end
-        @memcpy(a.cpointer(cur), src, len)
-        a.undefined(next_len)
-        a
-      end
-    else
-      // Unreachable: ponyc rejects _Unreachable() in this iftype else branch.
-      RegexEngineError
-    end
+    _triple[A](consume out, src, len, Pointer[U8], 0, Pointer[U8], 0)
 
   fun pair[A: (ResizableSeq[U8] iso & ByteSeq iso)](
     out: A,
@@ -282,9 +257,163 @@ primitive _AppendBytes
     len2: USize)
     : (A^ | RegexEngineError)
   =>
-    match \exhaustive\ apply[A](consume out, src1, len1)
-    | let mid: A => apply[A](consume mid, src2, len2)
-    | let e: RegexEngineError => e
+    _triple[A](consume out, src1, len1, src2, len2, Pointer[U8], 0)
+
+  fun from_triple[A: (ResizableSeq[U8] iso & ByteSeq iso)](
+    src1: Pointer[U8] tag,
+    len1: USize,
+    src2: Pointer[U8] tag,
+    len2: USize,
+    src3: Pointer[U8] tag,
+    len3: USize)
+    : (A^ | RegexEngineError)
+  =>
+    (let add12, let ov1) = len1.addc(len2)
+    (let total, let ov2) = add12.addc(len3)
+    if ov1 or ov2 then
+      return RegexEngineError
+    end
+    iftype A <: String iso then
+      if total > _StringMaxSpace() then
+        return RegexEngineError
+      end
+    end
+    _triple[A](recover A(total) end, src1, len1, src2, len2, src3, len3)
+
+  fun _triple[A: (ResizableSeq[U8] iso & ByteSeq iso)](
+    out: A,
+    src1: Pointer[U8] tag,
+    len1: USize,
+    src2: Pointer[U8] tag,
+    len2: USize,
+    src3: Pointer[U8] tag,
+    len3: USize)
+    : (A^ | RegexEngineError)
+  =>
+    (let add12, let ov1) = len1.addc(len2)
+    (let add_len, let ov2) = add12.addc(len3)
+    if ov1 or ov2 then
+      return RegexEngineError
+    end
+    if add_len == 0 then
+      return consume out
+    end
+    iftype A <: String iso then
+      recover
+        let s: String ref = consume out
+        let cur = s.size()
+        (let next_len, let ov3) = cur.addc(add_len)
+        if ov3 or (next_len > _StringMaxSpace()) then
+          return RegexEngineError
+        end
+        if s.space() < next_len then
+          s.reserve(next_len)
+          s.truncate(cur)
+          if s.space() < next_len then return RegexEngineError end
+        end
+        if len1 > 0 then @memcpy(s.cpointer(cur), src1, len1) end
+        if len2 > 0 then @memcpy(s.cpointer(cur + len1), src2, len2) end
+        if len3 > 0 then @memcpy(s.cpointer(cur + len1 + len2), src3, len3) end
+        s .> truncate(next_len)
+      end
+    elseif A <: Array[U8] iso then
+      recover
+        let a: Array[U8] ref = consume out
+        let cur = a.size()
+        (let next_len, let ov3) = cur.addc(add_len)
+        if ov3 then return RegexEngineError end
+        if a.space() < next_len then
+          a.reserve(next_len)
+          if a.space() < next_len then return RegexEngineError end
+        end
+        if len1 > 0 then @memcpy(a.cpointer(cur), src1, len1) end
+        if len2 > 0 then @memcpy(a.cpointer(cur + len1), src2, len2) end
+        if len3 > 0 then @memcpy(a.cpointer(cur + len1 + len2), src3, len3) end
+        a .> undefined(next_len)
+      end
+    else
+      // Unreachable: ponyc rejects _Unreachable() in this iftype else branch.
+      RegexEngineError
+    end
+
+primitive _ReplacementLiteral
+primitive _ReplacementTemplate
+primitive _ReplacementInvalidUtf8
+
+type _ReplacementKind is
+  ( _ReplacementLiteral
+  | _ReplacementTemplate
+  | _ReplacementInvalidUtf8 )
+
+primitive _ScanReplacement
+  fun apply(value: ByteSeq box): _ReplacementKind =>
+    """
+    Classify `value` using RFC 3629 UTF-8 rules. Returns `_ReplacementLiteral`
+    for valid UTF-8 with no `$`, `_ReplacementTemplate` when valid UTF-8
+    precedes the first `$` (bytes from `$` onward are not validated), or
+    `_ReplacementInvalidUtf8` when invalid UTF-8 appears before any `$`.
+    """
+    match \exhaustive\ value
+    | let s: String box => _scan[String box](s)
+    | let a: Array[U8] box => _scan[Array[U8] box](a)
+    end
+
+  fun _scan[S: ReadSeq[U8] box](value: S): _ReplacementKind =>
+    let len = value.size()
+    var i: USize = 0
+    try
+      while i < len do
+        let b0 = value(i)?
+        if b0 < 0x80 then
+          if b0 == '$' then
+            return _ReplacementTemplate
+          end
+          i = i + 1
+        elseif (b0 >= 0xC2) and (b0 <= 0xDF) then
+          if (len - i) < 2 then return _ReplacementInvalidUtf8 end
+          let b1 = value(i + 1)?
+          if (b1 and 0xC0) != 0x80 then return _ReplacementInvalidUtf8 end
+          i = i + 2
+        elseif (b0 >= 0xE0) and (b0 <= 0xEF) then
+          if (len - i) < 3 then return _ReplacementInvalidUtf8 end
+          let b1 = value(i + 1)?
+          let b2 = value(i + 2)?
+          if ((b1 and 0xC0) != 0x80) or ((b2 and 0xC0) != 0x80) then
+            return _ReplacementInvalidUtf8
+          end
+          if (b0 == 0xE0) and (b1 < 0xA0) then
+            return _ReplacementInvalidUtf8
+          end
+          if (b0 == 0xED) and (b1 > 0x9F) then
+            return _ReplacementInvalidUtf8
+          end
+          i = i + 3
+        elseif (b0 >= 0xF0) and (b0 <= 0xF4) then
+          if (len - i) < 4 then return _ReplacementInvalidUtf8 end
+          let b1 = value(i + 1)?
+          let b2 = value(i + 2)?
+          let b3 = value(i + 3)?
+          if ((b1 and 0xC0) != 0x80) or
+            ((b2 and 0xC0) != 0x80) or
+            ((b3 and 0xC0) != 0x80)
+          then
+            return _ReplacementInvalidUtf8
+          end
+          if (b0 == 0xF0) and (b1 < 0x90) then
+            return _ReplacementInvalidUtf8
+          end
+          if (b0 == 0xF4) and (b1 > 0x8F) then
+            return _ReplacementInvalidUtf8
+          end
+          i = i + 4
+        else
+          return _ReplacementInvalidUtf8
+        end
+      end
+      _ReplacementLiteral
+    else
+      _Unreachable()
+      _ReplacementInvalidUtf8
     end
 
 primitive _Compile
@@ -409,7 +538,8 @@ primitive _PCRE2Match
     Expand a replacement string for an existing match in `m` into `rep_buf`.
     Returns the PCRE2 result code (`> 0` on success with `rep_buf` holding the
     expanded bytes, `<= 0` on error). Requires `match_opts` to equal the
-    options used to produce `m`.
+    options used to produce `m`, and requires `(val_ptr, val_size)` to be valid
+    UTF-8 when `match_opts` includes `_PCRE2.no_utf_check()`.
     """
     let sub_opts =
       match_opts or
@@ -418,7 +548,9 @@ primitive _PCRE2Match
       _PCRE2.substitute_overflow_length()
 
     rep_buf.truncate(0)
-    let cap = rep_buf.space()
+    // truncate(0) null-terminates rep_buf, so its allocation is space() + 1
+    // bytes, leaving room for PCRE2's NUL terminator.
+    let cap = rep_buf.space() + 1
     var rep_len = cap
     var rc =
       @pcre2_substitute_8(
@@ -434,16 +566,18 @@ primitive _PCRE2Match
         rep_buf.cpointer(),
         addressof rep_len)
 
+    // On internal OOM, PCRE2 sets rep_len to PCRE2_UNSET (USize.max_value()).
+    // The _StringMaxSpace() bound excludes PCRE2_UNSET and oversized outputs.
     if (rc == _PCRE2.err_no_memory()) and
       (rep_len > cap) and
-      (rep_len <= (USize.max_value() - 2))
+      ((rep_len - 1) <= _StringMaxSpace())
     then
-      rep_buf.reserve(rep_len)
+      rep_buf.reserve(rep_len - 1)
       rep_buf.truncate(0)
-      if rep_buf.space() < rep_len then
+      if (rep_buf.space() + 1) < rep_len then
         return _PCRE2.err_no_memory()
       end
-      rep_len = rep_buf.space()
+      rep_len = rep_buf.space() + 1
       rc =
         @pcre2_substitute_8(
           pattern,
@@ -461,6 +595,8 @@ primitive _PCRE2Match
 
     if rc > 0 then
       rep_buf.truncate(rep_len)
+    else
+      rep_buf.truncate(0)
     end
 
     rc
@@ -695,7 +831,7 @@ class Regex
     global: Bool)
     : (A^ | RegexNoMatch | RegexReplaceError)
   =>
-    // Match before expanding even when not global, so replace returns
+    // Match before validating or expanding value so replace returns
     // RegexInvalidUtf8 for invalid subject UTF-8 and RegexInvalidReplacement
     // for invalid replacement UTF-8.
     let subj_ptr = _NonNullPtr(subject)
@@ -717,27 +853,46 @@ class Regex
 
     let val_ptr = _NonNullPtr(value)
     let val_size = value.size()
-    let rep_buf = String((val_size + 1).max(63))
-    let expand_rc1 =
-      _PCRE2Match.expand_replacement(
-        _pattern,
-        m,
+
+    (let rep_ptr, let rep_size, let rep_buf: (String ref | None)) =
+      match \exhaustive\ _ScanReplacement(value)
+      | _ReplacementInvalidUtf8 =>
+        return RegexInvalidReplacement
+      | _ReplacementLiteral =>
+        (val_ptr, val_size, None)
+      | _ReplacementTemplate =>
+        let buf = String(val_size.max(63))
+        let expand_rc1 =
+          _PCRE2Match.expand_replacement(
+            _pattern,
+            m,
+            subj_ptr,
+            subj_size,
+            offset,
+            used_opts1,
+            val_ptr,
+            val_size,
+            buf)
+        if expand_rc1 <= 0 then
+          return _ClassifyReplaceError(expand_rc1)
+        end
+        (buf.cpointer(), buf.size(), buf)
+      end
+
+    if not global then
+      return _AppendBytes.from_triple[A](
         subj_ptr,
-        subj_size,
-        offset,
-        used_opts1,
-        val_ptr,
-        val_size,
-        rep_buf)
-    if expand_rc1 <= 0 then
-      return _ClassifyReplaceError(expand_rc1)
+        match_start,
+        rep_ptr,
+        rep_size,
+        subj_ptr.offset(match_end),
+        subj_size - match_end)
     end
 
     let base = subj_size - (match_end - match_start)
-    (let est_len, let est_ov) = base.addc(rep_buf.size())
-    let single_cap = if est_ov then base else est_len end
-    let init_cap =
-      if global then single_cap.max(subj_size).max(63) else single_cap end
+    (let est_len, let est_ov) = base.addc(rep_size)
+    let first_cap = if est_ov then base else est_len end
+    let init_cap = first_cap.max(subj_size).max(63)
 
     var out: A = recover A(init_cap) end
     out =
@@ -745,16 +900,11 @@ class Regex
         consume out,
         subj_ptr,
         match_start,
-        rep_buf.cpointer(),
-        rep_buf.size())
+        rep_ptr,
+        rep_size)
       | let next_out: A => consume next_out
       | let e: RegexEngineError => return e
       end
-
-    if not global then
-      return _AppendBytes[A](
-        consume out, subj_ptr.offset(match_end), subj_size - match_end)
-    end
 
     var copy_from = match_end
     (var more, var attempt_off, var match_opts) =
@@ -780,28 +930,37 @@ class Regex
         return RegexEngineError
       end
 
-      let expand_rc =
-        _PCRE2Match.expand_replacement(
-          _pattern,
-          m,
-          subj_ptr,
-          subj_size,
-          attempt_off,
-          used_opts,
-          val_ptr,
-          val_size,
-          rep_buf)
-      if expand_rc <= 0 then
-        return _ClassifyReplaceError(expand_rc)
-      end
+      (let next_rep_ptr, let next_rep_size) =
+        match \exhaustive\ rep_buf
+        | let buf: String ref =>
+          // The first expand_replacement call validated value without
+          // PCRE2_NO_UTF_CHECK, so used_opts with PCRE2_NO_UTF_CHECK is safe.
+          let expand_rc =
+            _PCRE2Match.expand_replacement(
+              _pattern,
+              m,
+              subj_ptr,
+              subj_size,
+              attempt_off,
+              used_opts,
+              val_ptr,
+              val_size,
+              buf)
+          if expand_rc <= 0 then
+            return _ClassifyReplaceError(expand_rc)
+          end
+          (buf.cpointer(), buf.size())
+        | None =>
+          (val_ptr, val_size)
+        end
 
       out =
         match \exhaustive\ _AppendBytes.pair[A](
           consume out,
           subj_ptr.offset(copy_from),
           ms - copy_from,
-          rep_buf.cpointer(),
-          rep_buf.size())
+          next_rep_ptr,
+          next_rep_size)
         | let next_out: A => consume next_out
         | let e: RegexEngineError => return e
         end
