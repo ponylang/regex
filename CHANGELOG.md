@@ -12,6 +12,7 @@ All notable changes to this library will be documented in this file. This projec
 
 ### Changed
 
+- Update to work with ponyc 0.79.0 ([PR #145](https://github.com/ponylang/regex/pull/145))
 
 ## [3.0.0] - 2026-12-03
 
