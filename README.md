@@ -8,7 +8,7 @@ Production ready.
 
 ## Installation
 
-* Requires ponyc 0.76.0 or later.
+* Requires ponyc 0.79.0 or later.
 * Install [corral](https://github.com/ponylang/corral)
 * `corral add github.com/ponylang/regex.git --version 3.0.0`
 * `corral fetch` to fetch your dependencies

@@ -232,6 +232,26 @@ primitive _NonNullPtr
     let p = seq.cpointer()
     if p.is_null() then "".cpointer() else p end
 
+primitive _SubjectPtrAt
+  fun apply(subject: ByteSeq box, offset: USize): Pointer[U8] tag =>
+    """
+    Returns a C pointer to byte `offset` of `subject`, for a copy of at most
+    `subject.size() - offset` bytes from there. When no bytes remain, returns
+    `subject.cpointer()`, which can be null: `cpointer_at(subject.size())` can
+    raise, and `_AppendBytes` skips a copy of 0 bytes without using its
+    pointer.
+    """
+    if offset >= subject.size() then
+      subject.cpointer()
+    else
+      try
+        subject.cpointer_at(offset)?
+      else
+        _Unreachable()
+        subject.cpointer()
+      end
+    end
+
 primitive _StringMaxSpace
   """
   Maximum `space()` that `String.reserve` can satisfy. `String.reserve` caps
@@ -311,9 +331,16 @@ primitive _AppendBytes
           s.truncate(cur)
           if s.space() < next_len then return RegexEngineError end
         end
-        if len1 > 0 then @memcpy(s.cpointer(cur), src1, len1) end
-        if len2 > 0 then @memcpy(s.cpointer(cur + len1), src2, len2) end
-        if len3 > 0 then @memcpy(s.cpointer(cur + len1 + len2), src3, len3) end
+        try
+          if len1 > 0 then @memcpy(s.cpointer_at(cur)?, src1, len1) end
+          if len2 > 0 then @memcpy(s.cpointer_at(cur + len1)?, src2, len2) end
+          if len3 > 0 then
+            @memcpy(s.cpointer_at(cur + len1 + len2)?, src3, len3)
+          end
+        else
+          // Each copied offset is below next_len <= space(), so none raises.
+          _Unreachable()
+        end
         s .> truncate(next_len)
       end
     elseif A <: Array[U8] iso then
@@ -326,9 +353,16 @@ primitive _AppendBytes
           a.reserve(next_len)
           if a.space() < next_len then return RegexEngineError end
         end
-        if len1 > 0 then @memcpy(a.cpointer(cur), src1, len1) end
-        if len2 > 0 then @memcpy(a.cpointer(cur + len1), src2, len2) end
-        if len3 > 0 then @memcpy(a.cpointer(cur + len1 + len2), src3, len3) end
+        try
+          if len1 > 0 then @memcpy(a.cpointer_at(cur)?, src1, len1) end
+          if len2 > 0 then @memcpy(a.cpointer_at(cur + len1)?, src2, len2) end
+          if len3 > 0 then
+            @memcpy(a.cpointer_at(cur + len1 + len2)?, src3, len3)
+          end
+        else
+          // Each copied offset is below next_len <= space(), so none raises.
+          _Unreachable()
+        end
         a .> undefined(next_len)
       end
     else
@@ -885,7 +919,7 @@ class Regex
         match_start,
         rep_ptr,
         rep_size,
-        subj_ptr.offset(match_end),
+        _SubjectPtrAt(subject, match_end),
         subj_size - match_end)
     end
 
@@ -957,7 +991,7 @@ class Regex
       out =
         match \exhaustive\ _AppendBytes.pair[A](
           consume out,
-          subj_ptr.offset(copy_from),
+          _SubjectPtrAt(subject, copy_from),
           ms - copy_from,
           next_rep_ptr,
           next_rep_size)
@@ -971,7 +1005,7 @@ class Regex
     end
 
     _AppendBytes[A](
-      consume out, subj_ptr.offset(copy_from), subj_size - copy_from)
+      consume out, _SubjectPtrAt(subject, copy_from), subj_size - copy_from)
 
   fun split(subject: String box, offset: USize = 0)
     : (Array[String] iso^ | RegexMatchError)

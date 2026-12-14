@@ -89,6 +89,7 @@ actor \nodoc\ Main is TestList
     test.property(_TestScanReplacementMatchesPCRE2Prop)
     test(_TestScanReplacementEdgeCases)
     test(_TestReplaceFastPaths)
+    test(_TestReplaceMatchAtEndOfFullSubject)
     test.property(_TestReplacePathEquivalenceProp)
     ifdef windows and x86 then
       test(_TestWindowsJit)
@@ -7113,7 +7114,8 @@ class \nodoc\ iso _TestReplacePathEquivalenceProp
             out.append(p)
           end
           let s: String = consume out
-          s.array()
+          // The trim makes the subject's allocation end at its last byte.
+          (s + "!").array().trim(0, s.size())
         })
     let non_dollar_ascii_gen =
       Generators.frequency[U8](
@@ -7279,3 +7281,48 @@ class \nodoc\ iso _TestReplacePathEquivalenceProp
       r_jit.dispose()
       r_int.dispose()
     end
+
+class \nodoc\ iso _TestReplaceMatchAtEndOfFullSubject is UnitTest
+  """
+  Single and global `Regex.replace` return the expected bytes when a match
+  ends at the last byte of a subject whose allocation ends there: an
+  `Array[U8]` whose `size()` equals `space()`, and a `String` that isn't
+  null-terminated and whose `size()` equals `space()`.
+  """
+  fun name(): String => "regex/Regex.replace/match-at-end-of-full-subject"
+
+  fun apply(h: TestHelper) ? =>
+    let full_arr = (recover val Array[U8].init('a', 65) end).trim(0, 64)
+    h.assert_eq[USize](full_arr.size(), full_arr.space(), "array is full")
+    let full_str = ("a" * 65).trim(0, 64)
+    h.assert_eq[USize](full_str.size(), full_str.space(), "string is full")
+    h.assert_false(full_str.is_null_terminated(), "string has no NUL")
+
+    let subjects: Array[(String, ByteSeq)] val =
+      [("array", full_arr); ("string", full_str)]
+    let r_last = Regex("a$")?
+    let r_each = Regex("a")?
+    let r_run = Regex("a*")?
+    for (kind, subject) in subjects.values() do
+      let single =
+        _ExpectReplace(h, r_last.replace(subject, "X"), kind + " single")?
+      h.assert_eq[String](("a" * 63) + "X", consume single, kind + " single")
+
+      let each =
+        _ExpectReplace(
+          h,
+          r_each.replace(subject, "X" where global = true),
+          kind + " global each")?
+      h.assert_eq[String]("X" * 64, consume each, kind + " global each")
+
+      // The empty match at the end follows a match that ends there.
+      let run =
+        _ExpectReplace(
+          h,
+          r_run.replace(subject, "X" where global = true),
+          kind + " global run")?
+      h.assert_eq[String]("XX", consume run, kind + " global run")
+    end
+    r_last.dispose()
+    r_each.dispose()
+    r_run.dispose()
