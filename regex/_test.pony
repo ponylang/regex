@@ -2,8 +2,8 @@ use "pony_test"
 
 use @pcre2_config_8[I32](what: U32, where_to: Pointer[U32] tag)
 use @pcre2_general_context_create_8[Pointer[U8]](
-  private_malloc: Pointer[None] tag,
-  private_free: Pointer[None] tag,
+  private_malloc: @{(USize, _AllocCounter ref): Pointer[U8]},
+  private_free: @{(Pointer[U8], _AllocCounter ref)},
   memory_data: _AllocCounter ref)
 use @pcre2_general_context_free_8[None](gcontext: Pointer[U8] tag)
 use @pcre2_match_data_create_8[Pointer[_Match]](
